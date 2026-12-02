@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# devdash logs: logs of the docker compose projects (all their containers merged) and of the standalone containers
+#
+#   devdash-logs --list                print the sources ("<project|container>\t<name>\t<colored row>", after a header)
+#   devdash-logs --preview KIND NAME   print the last lines of a source, merged by time, filtered by the level
+#   devdash-logs --follow KIND NAME    follow a source live, in less (ctrl-c stops following, F follows again, q back)
+#   devdash-logs --level [next]        print the level filter (all, warnings or errors), or switch to the next one
+#
+# The lines are prefixed with their service and time; errors are red and warnings amber
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+LEVEL_FILE="$DEVDASH_SAVED/logs-level"
+LINES_PER_CONTAINER=150
+PREVIEW_LINES=300
+ERROR_PATTERN='error|critical|fatal|traceback|exception|panic|failed'
+WARNING_PATTERN='warn'
+
+# docker gives utc times: their local time is shifted by the utc offset of this machine, in minutes
+offset=$(date +%z)
+UTC_OFFSET=$(((10#${offset:1:2} * 60 + 10#${offset:3:2}) * (${offset:0:1}1)))
+
+# awk program: "<rfc3339 time> <line>" -> "<service> <local hh:mm:ss> <line>" (service and offset given as variables)
+PREFIX_AWK='{
+    hour = substr($1, 12, 2); minute = substr($1, 15, 2); second = substr($1, 18, 2)
+    total = ((hour * 60 + minute + offset) % 1440 + 1440) % 1440
+    time = sprintf("%02d:%02d:%s", int(total / 60), total % 60, second)
+    sort_key = substr($1, 1, 26)
+    $1 = ""
+    print sort_key "|" service " " time $0
+    fflush()
+}'
+
+level() {
+    local level
+    devdash_read level "$LEVEL_FILE"
+    [[ $level == warnings || $level == errors ]] || level=all
+    printf '%s\n' "$level"
+}
+
+next_level() {
+    case $(level) in
+    all) echo warnings ;;
+    warnings) echo errors ;;
+    *) echo all ;;
+    esac | devdash_write "$LEVEL_FILE"
+    level
+}
+
+list_sources() {
+    printf '%s\t%s\t  %s%-30s %-12s %s%s\n' "-" "-" "$c_dim" "SOURCE" "CONTAINERS" "STATE" "$c_reset"
+    docker ps --all --format '{{.Label "com.docker.compose.project"}}\t{{.Names}}\t{{.State}}' 2>/dev/null |
+        awk -F '\t' -v green="$c_green" -v amber="$c_amber" -v dim="$c_dim" -v fg="$c_fg" -v muted="$c_muted" \
+            -v reset="$c_reset" '
+        {
+            if ($1 == "") {
+                # a standalone container: a source of its own
+                color = ($3 == "running") ? green : dim
+                printf "container\t%s\t%s▤ %s%-30s %s%-12s %s%s%s\n", $2, color, fg, $2, muted, "1", color, $3, reset
+                next
+            }
+            total[$1]++
+            if ($3 == "running") up[$1]++
+        }
+        END {
+            for (p in total) {
+                color = (up[p] + 0 == total[p]) ? green : (up[p] + 0 > 0 ? amber : dim)
+                printf "project\t%s\t%s▤ %s%-30s %s%-12s %s%d/%d running%s\n", p, color, fg, p, muted, total[p], color, \
+                    up[p], total[p], reset
+            }
+        }' | sort -t $'\t' -k1,1r -k2,2
+}
+
+# containers of a source: "<container>\t<service>"
+containers_of() {
+    local kind=$1 name=$2
+    if [[ $kind == project ]]; then
+        docker ps --all --filter "label=com.docker.compose.project=$name" \
+            --format '{{.Names}}\t{{.Label "com.docker.compose.service"}}' 2>/dev/null
+    else
+        printf '%s\t%s\n' "$name" "$name"
+    fi
+}
+
+# lines that pass the level filter
+filter_level() {
+    case $(level) in
+    errors) grep --line-buffered -i -E "$ERROR_PATTERN" ;;
+    warnings) grep --line-buffered -i -E "$ERROR_PATTERN|$WARNING_PATTERN" ;;
+    *) cat ;;
+    esac
+}
+
+# "<service> <time> <line>" colored: each service with its own color, errors red, warnings amber
+colorize() {
+    awk -v dim="$c_dim" -v reset="$c_reset" -v red="$c_red" -v amber="$c_amber" -v fg="$c_fg" \
+        -v errors="$ERROR_PATTERN" -v warnings="$WARNING_PATTERN" -v series="$c_series" '
+        BEGIN { split(series, palette, "|") }
+        {
+            service = $1; time = $2
+            line = $0; sub(/^[^ ]+ [^ ]+ ?/, "", line)
+            if (!(service in color)) color[service] = palette[(++services - 1) % 8 + 1]
+            lower = tolower(line)
+            text = (lower ~ errors) ? red : (lower ~ warnings) ? amber : fg
+            printf "%s%-14s%s %s%s%s %s%s%s\n", color[service], substr(service, 1, 14), reset, dim, time, reset, \
+                text, line, reset
+            fflush()
+        }'
+}
+
+preview_source() {
+    local kind=$1 name=$2 container service
+    printf '%s%s %s▌%slogs of %s%s  %slevel: %s%s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$name" \
+        "$c_reset$c_bar_bg" "$c_muted" "$(level)" "$c_reset"
+    # the last lines of every container, merged by their time (hh:mm:ss shown)
+    while IFS=$'\t' read -r container service; do
+        [[ -n $container ]] || continue
+        docker logs --timestamps --tail "$LINES_PER_CONTAINER" "$container" 2>&1 |
+            awk -v service="${service:-$container}" -v offset="$UTC_OFFSET" "$PREFIX_AWK"
+    done < <(containers_of "$kind" "$name") |
+        sort -s -t '|' -k1,1 | cut -d '|' -f2- | filter_level | tail -n "$PREVIEW_LINES" | colorize
+}
+
+follow_source() {
+    local kind=$1 name=$2
+    # every container followed in the background, in their own process group, stopped when less is closed
+    set -m
+    (
+        while IFS=$'\t' read -r container service; do
+            [[ -n $container ]] || continue
+            docker logs --follow --timestamps --tail 50 "$container" 2>&1 |
+                awk -v service="${service:-$container}" -v offset="$UTC_OFFSET" "$PREFIX_AWK" | sed -u 's/^[^|]*|//' &
+        done < <(containers_of "$kind" "$name")
+        wait
+    ) | filter_level | colorize | less --RAW-CONTROL-CHARS --chop-long-lines +F \
+        --prompt=" $name logs ($(level)) · ctrl-c stop following · F follow · / search · ←→ sideways · q back"
+    kill -- -$! 2>/dev/null
+    pkill -f "docker logs --follow --timestamps --tail 50" -P $$ 2>/dev/null
+    return 0
+}
+
+case ${1-} in
+--list) list_sources ;;
+--preview) preview_source "${2-}" "${3-}" ;;
+--follow) follow_source "${2-}" "${3-}" ;;
+--level)
+    if [[ ${2-} == next ]]; then next_level; else level; fi
+    ;;
+*)
+    echo "devdash-logs: use --list, --preview, --follow or --level" >&2
+    exit 2
+    ;;
+esac

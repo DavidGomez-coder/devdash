@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+# devdash-customize: customize the dashboard (colors, layout, session, monitor, top bar, keys and commands)
+#
+#   devdash-customize                  the customizer (fzf; alt-, in the dashboard opens it in a popup)
+#   devdash-customize --list           print its rows ("<id>\t<type>\t<colored row>")
+#   devdash-customize --preview ID     print what a row is, its value and its default (and the theme, for colors)
+#   devdash-customize --edit ID        change a row (asks for the value in the terminal)
+#   devdash-customize --reset ID       give a row its default again (a command: remove it)
+#   devdash-customize --command-key ID change the key of a command
+#
+# In the menu: j k move, ⏎ change, d default, s the key of a command, r run it, a show the changes now, / search,
+# esc done
+#
+# Every change is saved in ~/.config/devdash/devdash.conf at once (with its comments: it can be edited by hand too).
+# Leaving the customizer shows the changes in the open dashboard (devdash-config --apply); `a` shows them before
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/config.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+SELF="$DEVDASH_BIN/devdash-customize"
+CONFIG="$DEVDASH_BIN/devdash-config"
+USER_CONF="$DEVDASH_CONFIG/devdash.conf"
+CHANGED="$DEVDASH_STATE/customize.changed"
+
+# rows: "id|type|description". Types: choice:a,b (one of them), yesno, color, words:a,b,c (some of them, in order),
+# width (percent min max), number, key (tmux key names), dir, text
+ROWS=(
+    "#theme|section|colors of every part: tmux, the lists, the top bar, btop and the tilix profile"
+    "theme.preset|preset|a whole palette; the colors you set below win over it"
+    "theme.terminal|yesno|the terminal (tilix profile of the dashboard) follows the theme too"
+    "theme.accent|color|main accent: the active pane, the selection, the active tab"
+    "theme.accent2|color|bright accent: keys, labels, highlights"
+    "theme.accent_dim|color|dark accent: the clock, box lines of btop, scrollbars"
+    "theme.bg|color|background"
+    "theme.surface|color|bars (the top bar, title lines)"
+    "theme.selection|color|background of the selected row"
+    "theme.line|color|borders and separators"
+    "theme.faint|color|tabs of the inactive panes"
+    "theme.fg|color|text"
+    "theme.bright|color|strong text"
+    "theme.muted|color|details"
+    "theme.dim|color|secondary text"
+    "theme.info|color|info and new things"
+    "theme.warn|color|warnings and changes"
+    "theme.error|color|errors"
+    "theme.blue|color|blue of the terminal"
+    "theme.magenta|color|magenta of the terminal"
+    "#layout|section|what goes where"
+    "layout.sides|choice:files monitor,monitor files|left to right: the files side and the monitor side"
+    "layout.files|choice:tree viewer,viewer tree|the order of the tree and the viewer"
+    "layout.left|choice:files,shell|what the files side shows when nothing was saved"
+    "layout.right|choice:monitor,system|what the monitor side shows when nothing was saved"
+    "layout.viewer|yesno|the viewer next to the tree (without it, files are edited in a window of their own)"
+    "layout.system|yesno|btop, on the monitor side (1 / 2 switch it with the monitor)"
+    "layout.notifications|yesno|desktop notifications of the containers in trouble"
+    "layout.tree_width|width|width of the tree: share of the window, minimum and maximum columns"
+    "layout.monitor_width|width|width of the monitor"
+    "layout.system_width|width|width of btop (it needs 80 columns with all its boxes)"
+    "#session|section|closing and opening the dashboard"
+    "session.on_close|choice:keep,end|closing the window: keep it running, hidden (it opens as it was), or end it"
+    "session.restore|yesno|a new dashboard opens as the last one was left: sides, focus, tabs, tree, directory"
+    "session.start_dir|dir|directory of a new dashboard (ctrl+alt+t): the last one used, when restore is on"
+    "#monitor|section|the monitor pane"
+    "monitor.tabs|words:docker,git,ports,k8s,commands|tabs and their order"
+    "monitor.refresh|number|seconds between refreshes (only while it can be seen)"
+    "monitor.details|text|height of the details below the list (e.g. 55%)"
+    "#bar|section|the top bar"
+    "bar.left|words:brand,project,branch|items on the left, in order"
+    "bar.right|words:cpu,mem,load,docker,battery,clock|items on the right, in order"
+    "bar.interval|number|seconds between refreshes"
+    "#keys|section|keys without the prefix (tmux names: M- alt, C- ctrl, S- shift, F1...; several: separated by spaces)"
+    "keys.pane_left|key|go to the pane on the left"
+    "keys.pane_right|key|go to the pane on the right"
+    "keys.switch_side|key|switch the view of the side: files ⇄ shell, monitor ⇄ system"
+    "keys.next_window|key|next window: the dashboard, container shells, commands"
+    "keys.zoom|key|zoom the pane / back"
+    "keys.help|key|the keys (help)"
+    "keys.customize|key|this customizer"
+    "keys.files|key|show the files"
+    "keys.shell|key|show the shell"
+    "keys.monitor|key|show the monitor"
+    "keys.system|key|show btop"
+    "#prefix-keys|section|keys after the prefix"
+    "prefix-keys.prefix|key|the prefix"
+    "prefix-keys.pane_left|key|go to the pane on the left"
+    "prefix-keys.pane_right|key|go to the pane on the right"
+    "prefix-keys.switch_side|key|switch the view of the side"
+    "prefix-keys.tree|key|the tree"
+    "prefix-keys.viewer|key|the viewer"
+    "prefix-keys.shell|key|the shell"
+    "prefix-keys.monitor|key|the monitor"
+    "prefix-keys.system|key|btop"
+    "prefix-keys.docker|key|the docker tab of the monitor"
+    "prefix-keys.git|key|the git tab"
+    "prefix-keys.ports|key|the ports tab"
+    "prefix-keys.k8s|key|the k8s tab"
+    "prefix-keys.commands|key|the commands tab"
+    "prefix-keys.next_window|key|next window"
+    "prefix-keys.zoom|key|zoom the pane"
+    "prefix-keys.help|key|the keys (help)"
+    "prefix-keys.customize|key|this customizer"
+)
+
+declare -A TYPE DESCRIPTION
+for row in "${ROWS[@]}"; do
+    IFS='|' read -r id type description <<<"$row"
+    TYPE[$id]=$type DESCRIPTION[$id]=$description
+done
+
+# the defaults (to show them, and to know what was changed)
+declare -A DEFAULT=()
+devdash_conf_read "$DEVDASH_DEFAULTS" DEFAULT
+declare -A USER_VALUES=()
+devdash_conf_read "$USER_CONF" USER_VALUES
+
+# a color swatch
+swatch() {
+    devdash_is_color "$1" || return 0
+    printf '\e[38;2;%sm██\e[0m' "$(devdash_rgb "$1")"
+}
+
+# value of a row as it's used (a color: the palette, so the preset's when it's not set)
+value_of() {
+    local id=$1
+    if [[ ${TYPE[$id]-} == color ]]; then printf '%s' "${DEVDASH_COLOR[${id#theme.}]-}"; else printf '%s' "${DEVDASH_CONF[$id]-}"; fi
+}
+
+# whether a row was changed (it's in the user's file with another value than the default)
+is_changed() {
+    [[ -n ${USER_VALUES[$1]+set} && ${USER_VALUES[$1]} != "${DEFAULT[$1]-}" ]]
+}
+
+list() {
+    local row id type description value mark name key
+    printf '%s\t%s\t  %s%-24s %-28s %s%s\n' "-" "-" "$c_dim" "SETTING" "VALUE" "WHAT IT IS" "$c_reset"
+    for row in "${ROWS[@]}"; do
+        IFS='|' read -r id type description <<<"$row"
+        if [[ $type == section ]]; then
+            printf '%s\tsection\t%s%s%s %s%s%s\n' "$id" "$c_bold$c_green" "${id#\#}" "$c_reset" "$c_dim" "$description" "$c_reset"
+            continue
+        fi
+        mark=" "
+        is_changed "$id" && mark="${c_amber}●${c_reset}"
+        # a color: its swatch before it (the padding counts only what can be seen)
+        if [[ $type == color ]]; then
+            value=${DEVDASH_COLOR[${id#theme.}]-}
+            printf -v value '%s %-25s' "$(swatch "$value")" "$value"
+        else
+            printf -v value '%-28s' "${DEVDASH_CONF[$id]-}"
+        fi
+        ((${#description} > 60)) && description="${description:0:58}.."
+        printf '%s\t%s\t%s %s%-24s %s%s %s%s%s\n' "$id" "$type" "$mark" "$c_fg" "${id#*.}" "$c_bright" "$value" \
+            "$c_muted" "$description" "$c_reset"
+    done
+    # the commands, their keys, and a row to add one
+    printf '%s\tsection\t%s%s%s %s%s%s\n' "#commands" "$c_bold$c_green" "commands" "$c_reset" "$c_dim" \
+        "your commands: the commands tab of the monitor runs them; a key runs one from anywhere" "$c_reset"
+    while read -r name; do
+        [[ -n $name ]] || continue
+        key=${DEVDASH_CONF[command-keys.$name]-}
+        printf 'commands.%s\tcommand\t  %s%-24s %s%-28s %s%s%s\n' "$name" "$c_fg" "$name" "$c_bright" \
+            "${DEVDASH_CONF[commands.$name]:0:28}" "$c_muted" "${key:+key: prefix $key}" "$c_reset"
+    done < <(for id in "${!DEVDASH_CONF[@]}"; do [[ $id == commands.* && -n ${DEVDASH_CONF[$id]} ]] && echo "${id#commands.}"; done | sort)
+    printf '%s\tadd\t  %s+ add a command%s\n' "+command" "$c_lime" "$c_reset"
+}
+
+# a small dashboard drawn with the palette
+theme_sample() {
+    local -n c=DEVDASH_COLOR
+    local bg sf
+    fgc() { printf '\e[38;2;%sm' "$(devdash_rgb "${c[$1]}")"; }
+    bgc() { printf '\e[48;2;%sm' "$(devdash_rgb "${c[$1]}")"; }
+    bg=$(bgc bg) sf=$(bgc surface)
+    printf '%s%s%s ◆ devdash %s%s %s%sproject%s %son %sbranch%s        %scpu %s12%%  %smem %s47%%  %sdocker %s3/4 %s%s 14:40 \e[0m\n' \
+        "$(bgc accent)" "$(fgc bg)" "$c_bold" "$c_reset" "$sf" "$(fgc bright)" "$c_bold" "$c_reset$sf" "$(fgc dim)" \
+        "$(fgc accent2)" "$sf" "$(fgc dim)" "$(fgc accent)" "$(fgc dim)" "$(fgc accent)" "$(fgc dim)" "$(fgc warn)" \
+        "$(bgc accent_dim)" "$(fgc bright)"
+    printf '%s%s %sj k%s move  %s·  %s⏎%s view   %s                                          \e[0m\n' "$bg" \
+        "$(fgc muted)" "$(fgc accent2)" "$(fgc muted)" "$(fgc faint)" "$(fgc accent2)" "$(fgc muted)" "$bg"
+    printf '%s%s─%s%s files %s%s shell %s─────────────── %s%s monitor %s%s system %s────────\e[0m\n' "$bg" "$(fgc accent)" \
+        "$(bgc accent)" "$(fgc bg)" "$bg" "$(fgc dim)" "$(fgc line)" "$(bgc line)" "$(fgc fg)" "$bg" "$(fgc faint)" "$(fgc line)"
+    printf '%s%s ▸ apps/                  %s│%s  docker 3/4 %s git 28  ports 15    \e[0m\n' "$bg" "$(fgc fg)" \
+        "$(fgc line)" "$(bgc accent)$(fgc bg)" "$bg$(fgc muted)"
+    printf '%s%s▌%s   models.py  %sM          %s│%s ● %sdjango-1     %sup 3h %s✓ \e[0m\n' "$(bgc selection)" \
+        "$(fgc accent)" "$(fgc bright)" "$(fgc warn)" "$bg$(fgc line)" "$(fgc accent)" "$(fgc fg)" "$(fgc accent)" \
+        "$(fgc accent)"
+    printf '%s%s    views.py   %s?          %s│%s ● %sworker-1     %sexited 1     \e[0m\n' "$bg" "$(fgc fg)" "$(fgc info)" \
+        "$(fgc line)" "$(fgc error)" "$(fgc dim)" "$(fgc error)"
+    printf '%s%s    tests/     %s3 changes  %s│%s   8000 %shttp://localhost:8000 \e[0m\n' "$bg" "$(fgc dim)" "$(fgc muted)" \
+        "$(fgc line)" "$(fgc info)" "$(fgc dim)"
+    unset -f fgc bgc
+}
+
+preview() {
+    local id=$1 type=${TYPE[$1]-} value default token
+    case $id in
+    +command)
+        printf '\n %sa new command: a name (letters, digits, - and _), the command line and, if you want, a key%s\n' \
+            "$c_fg" "$c_reset"
+        printf ' %s(after the prefix) to run it from anywhere%s\n\n' "$c_fg" "$c_reset"
+        printf '   %stests%s    %smake test%s          %skey T%s\n' "$c_lime" "$c_reset" "$c_fg" "$c_reset" "$c_muted" "$c_reset"
+        printf '   %sup%s       %sdocker compose up -d%s\n' "$c_lime" "$c_reset" "$c_fg" "$c_reset"
+        return
+        ;;
+    commands.*)
+        printf '%s%s %s▌%s%s%s\n\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "${id#commands.}" "$c_reset"
+        printf ' %srun%s   %s%s%s\n' "$c_dim" "$c_reset" "$c_fg" "${DEVDASH_CONF[$id]}" "$c_reset"
+        printf ' %skey%s   %s%s%s\n\n' "$c_dim" "$c_reset" "$c_fg" "${DEVDASH_CONF[command-keys.${id#commands.}]:-none}" "$c_reset"
+        printf ' %s⏎ edit the command · s its key · d remove it · r run it%s\n' "$c_muted" "$c_reset"
+        return
+        ;;
+    \#*)
+        printf '\n %s%s%s\n\n %s%s%s\n' "$c_bold$c_green" "${id#\#}" "$c_reset" "$c_fg" "${DESCRIPTION[$id]-}" "$c_reset"
+        [[ $id == "#theme" ]] && { printf '\n'; theme_sample; }
+        return
+        ;;
+    esac
+    [[ -n $type ]] || return 0
+    value=$(value_of "$id")
+    default=${DEFAULT[$id]-}
+    printf '%s%s %s▌%s%s%s  %s[%s]%s\n\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "${id#*.}" "$c_reset$c_bar_bg" \
+        "$c_muted" "${id%%.*}" "$c_reset"
+    printf ' %s%s%s\n\n' "$c_fg" "${DESCRIPTION[$id]}" "$c_reset"
+    printf ' %svalue%s     %s%s %s%s\n' "$c_dim" "$c_reset" "$c_bright" "$value" "$(swatch "$value")" "$c_reset"
+    if [[ $type == color ]]; then
+        printf ' %sdefault%s   %sthe preset'"'"'s%s\n' "$c_dim" "$c_reset" "$c_muted" "$c_reset"
+    else
+        printf ' %sdefault%s   %s%s%s\n' "$c_dim" "$c_reset" "$c_muted" "${default:-(none)}" "$c_reset"
+    fi
+    case $type in
+    choice:*) printf ' %soptions%s   %s%s%s\n' "$c_dim" "$c_reset" "$c_muted" "${type#choice:}" "$c_reset" ;;
+    words:*) printf ' %sitems%s     %s%s%s\n' "$c_dim" "$c_reset" "$c_muted" "${type#words:}" "$c_reset" ;;
+    preset) printf ' %spresets%s   %s%s%s\n' "$c_dim" "$c_reset" "$c_muted" "$(devdash_theme_names | tr '\n' ' ')" "$c_reset" ;;
+    key) printf ' %sexamples%s  %sM-h (alt-h)  C-g (ctrl-g)  F5  S-Left  Space%s\n' "$c_dim" "$c_reset" "$c_muted" "$c_reset" ;;
+    width) printf ' %sformat%s    %s<share>%% <minimum> <maximum>, e.g. 36%% 72 100%s\n' "$c_dim" "$c_reset" "$c_muted" "$c_reset" ;;
+    esac
+    printf '\n %s⏎ change · d default%s\n' "$c_muted" "$c_reset"
+    if [[ $id == theme.* ]]; then
+        printf '\n'
+        local count=0
+        for token in accent accent2 accent_dim info warn error blue magenta; do
+            printf ' %s %s%-10s%s' "$(swatch "${DEVDASH_COLOR[$token]}")" "$c_dim" "$token" "$c_reset"
+            ((++count % 4)) || printf '\n'
+        done
+        printf '\n\n'
+        theme_sample
+    fi
+    # keys: who else uses them
+    if [[ $type == key ]]; then
+        "$CONFIG" --check 2>/dev/null | grep -F "$id" | sed "s/^/ ${c_red}/; s/$/${c_reset}/"
+    fi
+    return 0
+}
+
+# ask for a value in the terminal, with the current one to edit
+ask() {
+    local prompt=$1 current=$2 answer
+    printf '\n %s%s%s\n' "$c_fg" "$prompt" "$c_reset" >&2
+    IFS= read -r -e -i "$current" -p " ❯ " answer || return 1
+    printf '%s' "$answer"
+}
+
+# pick one of some options (fzf)
+pick() {
+    local label=$1 current=$2 position=1 index=0 option
+    shift 2
+    # the cursor starts on the current value
+    for option in "$@"; do
+        ((++index))
+        [[ $option == "$current" ]] && position=$index
+    done
+    printf '%s\n' "$@" | fzf "${DEVDASH_FZF_STYLE[@]}" --list-label " $label " --header " ⏎ choose · esc cancel" \
+        --no-sort --sync --bind "load:pos($position)" --height 40% || return 1
+}
+
+fail() {
+    printf '\n %s%s%s  %s(any key)%s' "$c_red" "$1" "$c_reset" "$c_dim" "$c_reset" >&2
+    read -r -s -n 1
+    return 1
+}
+
+save() {
+    "$CONFIG" --set "$1" "$2"
+    touch "$CHANGED"
+}
+
+edit() {
+    local id=$1 type=${TYPE[$1]-} current value word allowed name command key
+    current=$(value_of "$id")
+    case $id in
+    +command)
+        name=$(ask "name of the command (letters, digits, - and _)" "") || return 0
+        [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { fail "use letters, digits, - and _"; return 0; }
+        command=$(ask "command line (it runs in the directory of the shell pane)" "${DEVDASH_CONF[commands.$name]-}") || return 0
+        [[ -n $command ]] || return 0
+        save "commands.$name" "$command"
+        key=$(ask "a key after the prefix, to run it from anywhere (empty: none)" "") || return 0
+        [[ -z $key ]] || set_key "$name" "$key"
+        return 0
+        ;;
+    commands.*)
+        command=$(ask "command line of ${id#commands.}" "${DEVDASH_CONF[$id]}") || return 0
+        [[ -n $command ]] && save "$id" "$command"
+        return 0
+        ;;
+    \#*) return 0 ;;
+    esac
+    case $type in
+    preset) value=$(pick theme "$current" $(devdash_theme_names)) || return 0 ;;
+    yesno) value=$(pick "${id#*.}" "$current" yes no) || return 0 ;;
+    choice:*)
+        IFS=',' read -r -a allowed <<<"${type#choice:}"
+        value=$(pick "${id#*.}" "$current" "${allowed[@]}") || return 0
+        ;;
+    color)
+        value=$(ask "${id#theme.}: a color as #rrggbb (empty: the preset's)" "$current") || return 0
+        if [[ -z $value ]]; then "$CONFIG" --unset "$id"; touch "$CHANGED"; return 0; fi
+        devdash_is_color "$value" || { fail "\"$value\" is not a color (#rrggbb)"; return 0; }
+        ;;
+    words:*)
+        value=$(ask "${id#*.}: some of ${type#words:} (in order, separated by spaces)" "$current") || return 0
+        for word in $value; do
+            [[ ,${type#words:}, == *",$word,"* ]] || { fail "\"$word\" isn't one of ${type#words:}"; return 0; }
+        done
+        ;;
+    width)
+        value=$(ask "${id#*.}: <share>% <minimum> <maximum>" "$current") || return 0
+        [[ $value =~ ^[0-9]{1,2}%\ [0-9]+\ [0-9]+$ ]] || { fail "use, e.g., 36% 72 100"; return 0; }
+        ;;
+    number)
+        value=$(ask "${id#*.}: seconds" "$current") || return 0
+        [[ $value =~ ^[0-9]+(\.[0-9]+)?$ && $value != 0 ]] || { fail "use a number of seconds"; return 0; }
+        ;;
+    key)
+        value=$(ask "${id#*.}: tmux key names, separated by spaces (empty: none)" "$current") || return 0
+        for word in $value; do
+            [[ $word =~ ^([CMS]-)*([^[:space:]\'\"\\]|F([1-9]|1[0-2])|Space|Tab|BTab|Enter|Escape|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|IC|DC)$ ]] ||
+                { fail "\"$word\" is not a tmux key"; return 0; }
+        done
+        ;;
+    dir)
+        value=$(ask "${id#*.}: a directory" "$current") || return 0
+        [[ -d ${value/#\~/$HOME} ]] || { fail "$value is not a directory"; return 0; }
+        ;;
+    *) value=$(ask "${id#*.}" "$current") || return 0 ;;
+    esac
+    save "$id" "$value"
+}
+
+set_key() {
+    local name=$1 key=$2
+    if [[ -z $key ]]; then
+        "$CONFIG" --unset "command-keys.$name"
+    elif [[ $key =~ ^([CMS]-)*([^[:space:]\'\"\\]|F([1-9]|1[0-2]))$ ]]; then
+        save "command-keys.$name" "$key"
+    else
+        fail "\"$key\" is not a tmux key"
+        return 0
+    fi
+    touch "$CHANGED"
+}
+
+# the key of a command (s on its row)
+command_key() {
+    local id=$1 name key
+    [[ $id == commands.* ]] || return 0
+    name=${id#commands.}
+    key=$(ask "key of $name after the prefix (empty: none)" "${DEVDASH_CONF[command-keys.$name]-}") || return 0
+    set_key "$name" "$key"
+}
+
+reset() {
+    local id=$1
+    case $id in
+    commands.*)
+        "$CONFIG" --unset "$id"
+        "$CONFIG" --unset "command-keys.${id#commands.}"
+        ;;
+    \#* | +command) return 0 ;;
+    *) "$CONFIG" --unset "$id" ;;
+    esac
+    touch "$CHANGED"
+}
+
+apply() {
+    [[ -f $CHANGED ]] || return 0
+    printf '\n %sshowing the changes in the dashboard…%s\n' "$c_muted" "$c_reset"
+    "$CONFIG" --apply
+    rm -f "$CHANGED"
+}
+
+# a bound key: typed in the search while it's shown, an action otherwise (fzf transform; $2 the row id, $3 its type)
+key_action() {
+    local key=$1 id=$2 type=$3 reload="reload('$SELF' --list)+refresh-preview"
+    if [[ ${FZF_INPUT_STATE-} != hidden ]]; then
+        case $key in
+        # hiding the search: the movement keys move again
+        esc) [[ -n ${FZF_QUERY-} ]] && echo "clear-query" || echo "hide-input+rebind(j,k,g,G)" ;;
+        *) echo "put($key)" ;;
+        esac
+        return
+    fi
+    case $key in
+    # showing the search: the movement keys are typed (fzf's default) until it's hidden
+    /) echo "show-input+unbind(j,k,g,G)" ;;
+    s) [[ $type == command ]] && echo "execute('$SELF' --command-key '$id')+$reload" ;;
+    d) echo "execute-silent('$SELF' --reset '$id')+$reload" ;;
+    r) [[ $type == command ]] && echo "execute-silent('$DEVDASH_BIN/devdash-commands' --run '${id#commands.}')" ;;
+    a) echo "execute('$SELF' --apply)+$reload" ;;
+    \?) echo "toggle-preview" ;;
+    esc) echo "abort" ;;
+    esac
+}
+
+case ${1-} in
+--list) list ;;
+--preview) preview "${2-}" ;;
+--edit) edit "${2-}" ;;
+--command-key) command_key "${2-}" ;;
+--key-action) key_action "${2-}" "${3-}" "${4-}" ;;
+--reset) reset "${2-}" ;;
+--apply) apply ;;
+"")
+    [[ -t 0 && -t 1 ]] || {
+        echo "devdash-customize: it must run in a terminal" >&2
+        exit 1
+    }
+    "$CONFIG" --init
+    rm -f "$CHANGED"
+    # the movement keys are fzf actions (no process on each key); the rest go through --key-action
+    binds=(--bind "j:down,k:up,g:first,G:last")
+    for key in / d s r a "?" esc; do
+        binds+=(--bind "$key:transform('$SELF' --key-action '$key' {1} {2})")
+    done
+    "$SELF" --list | fzf "${DEVDASH_FZF_STYLE[@]}" \
+        --delimiter $'\t' --with-nth 3 --header-lines 1 --track --no-sort --no-input \
+        --list-label ' customize devdash ' --input-label ' search ' \
+        --header " $(devdash_hints ⏎ change d default s "key of a command" r "run it" a "show now" / search esc done) " \
+        --preview "'$SELF' --preview {1}" \
+        --preview-window 'right,50%,border-rounded,noinfo,<120(down,50%,border-rounded,noinfo)' \
+        --preview-label ' setting ' \
+        --bind "enter:execute('$SELF' --edit {1})+reload('$SELF' --list)+refresh-preview" \
+        --bind "del:execute-silent('$SELF' --reset {1})+reload('$SELF' --list)+refresh-preview" \
+        "${binds[@]}"
+    apply
+    ;;
+*)
+    echo "devdash-customize: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac

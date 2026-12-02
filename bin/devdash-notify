@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# devdash notify: desktop notifications of docker containers in trouble, while the dashboard is open
+#
+#   devdash-notify          watch the docker events (run in a hidden pane of the dashboard)
+#   devdash-notify --test   send a test notification
+#
+# It notifies when a container exits with an error, restarts in a loop (3 exits in 5 minutes), becomes unhealthy, or
+# runs out of memory; and when an unhealthy one is healthy again. The exits after a stop or kill (asked for) are
+# ignored, and the same notification of a container isn't repeated within 5 minutes
+#
+# It also tells the other scripts when a container changes (devdash_docker_changed), so they can keep their `docker ps`
+# snapshot longer instead of asking docker every few seconds
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+REPEAT_SECONDS=300
+LOOP_EXITS=3
+STOP_GRACE_SECONDS=20
+
+declare -A last_notified=() stopped_at=() exits=() unhealthy=()
+
+notify() {
+    local urgency=$1 title=$2 body=$3
+    notify-send --app-name=devdash --urgency="$urgency" --icon=dialog-warning "$title" "$body" 2>/dev/null
+    printf '%s  %s: %s\n' "$(date '+%H:%M:%S')" "$title" "$body"
+}
+
+# notify once per container and kind within REPEAT_SECONDS
+notify_once() {
+    local key="$1/$2" now
+    printf -v now '%(%s)T' -1
+    ((now - ${last_notified[$key]:-0} < REPEAT_SECONDS)) && return 0
+    last_notified[$key]=$now
+    notify "$3" "$4" "$5"
+}
+
+on_event() {
+    local status=$1 name=$2 exit_code=$3 now
+    printf -v now '%(%s)T' -1
+    # every event watched changes what `docker ps` shows
+    devdash_docker_changed
+    case $status in
+    stop | kill)
+        stopped_at[$name]=$now
+        ;;
+    die)
+        # an exit asked for (docker stop / kill) or a clean one isn't a problem
+        ((now - ${stopped_at[$name]:-0} < STOP_GRACE_SECONDS)) && return 0
+        [[ ${exit_code:-0} == 0 ]] && return 0
+        # exits of the last 5 minutes
+        local recent=() time
+        for time in ${exits[$name]-} "$now"; do ((now - time < REPEAT_SECONDS)) && recent+=("$time"); done
+        exits[$name]="${recent[*]}"
+        if ((${#recent[@]} >= LOOP_EXITS)); then
+            notify_once "$name" loop critical "$name restarts in a loop" "${#recent[@]} exits in 5 minutes (last code $exit_code)"
+        else
+            notify_once "$name" die critical "$name exited" "exit code $exit_code"
+        fi
+        ;;
+    oom)
+        notify_once "$name" oom critical "$name ran out of memory" "the kernel killed it (oom)"
+        ;;
+    "health_status: unhealthy")
+        unhealthy[$name]=1
+        notify_once "$name" unhealthy critical "$name is unhealthy" "its health check fails"
+        ;;
+    "health_status: healthy")
+        if [[ -n ${unhealthy[$name]-} ]]; then
+            unset "unhealthy[$name]"
+            notify normal "$name is healthy again" "its health check passes"
+        fi
+        ;;
+    esac
+}
+
+if [[ ${1-} == --test ]]; then
+    notify normal "devdash" "desktop notifications work"
+    exit 0
+fi
+
+# the other scripts keep their docker snapshot longer while this runs
+printf '%s\n' "$$" | devdash_write "$DEVDASH_DOCKER_WATCH"
+trap 'rm -f "$DEVDASH_DOCKER_WATCH"' EXIT
+
+printf '%sdevdash notifications%s: watching docker (exits with errors, restart loops, unhealthy, out of memory)\n\n' \
+    "$c_green" "$c_reset"
+# docker events is followed while docker is up; if it goes away, it's watched again a few seconds later
+while :; do
+    while IFS=$'\t' read -r status name exit_code; do
+        on_event "$status" "$name" "$exit_code"
+    done < <(docker events --filter type=container --filter event=create --filter event=start --filter event=restart \
+        --filter event=pause --filter event=unpause --filter event=rename --filter event=destroy \
+        --filter event=die --filter event=oom --filter event=stop --filter event=kill --filter event=health_status \
+        --format '{{.Action}}{{"\t"}}{{.Actor.Attributes.name}}{{"\t"}}{{.Actor.Attributes.exitCode}}' 2>/dev/null)
+    sleep 5
+done

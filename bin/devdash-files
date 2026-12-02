@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# devdash files pane: the files of the shell pane directory as a tree (fzf); the viewer pane shows the selected one
+#
+#   devdash-files              run the pane
+#   devdash-files --list       print the entries ("<absolute path>\t<dir|file>\t<relative path>\t<colored row>"): the
+#                              tree while the filter is empty, a flat list of files while searching
+#   devdash-files --label      print the label of the list (directory and git branch)
+#   devdash-files --select P   save P as the selected entry (shown by the viewer pane)
+#   devdash-files --key K TYPE PATH INDEX   fzf actions of a key on an entry (see the keys below)
+#   devdash-files --query Q    switch between the tree (empty filter) and the flat list (searching)
+#
+# Normal mode (the filter hidden): j k g G move, l / right unfold a directory (or go into it, or view a file), h / left
+# fold it (or go to its parent), enter folds / unfolds or views, e edit, o vscode, y copy path, v viewer, r reload,
+# / search. While searching every key is typed (and fzf's editing keys work); esc ends it
+#
+# The shell pane asks this pane to reload its list when it changes of directory (see devdash.zsh), through the fzf
+# http server (`--listen-unsafe`), protected with a random api key
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+SELF="$DEVDASH_BIN/devdash-files"
+# the movement keys bound as fzf actions
+MOVES="j,k,g,G"
+TREE="$DEVDASH_LIB/tree.py"
+# the colors of the tree: the theme's
+TREE_PALETTE=""
+for color in faint accent accent2 fg dim info warn error; do TREE_PALETTE+="$color=${DEVDASH_COLOR[$color]} "; done
+MODE="$DEVDASH_STATE/files-mode" # tree or flat
+MAX_FILES=50000
+
+# directories never listed outside of git repositories
+PRUNE=(.git node_modules .venv venv __pycache__ .mypy_cache .ruff_cache .pytest_cache .cache .tox dist build target)
+
+# files of the current directory as "<git code>\t<relative path>" (codes only inside git repositories)
+entries() {
+    if git rev-parse --is-inside-work-tree &>/dev/null; then
+        local prefix
+        prefix=$(git rev-parse --show-prefix 2>/dev/null)
+        awk -F '\t' 'FNR == NR { mark[$2] = $1; next } { printf "%s\t%s\n", ($0 in mark ? mark[$0] : "  "), $0 }' \
+            <(git -c core.quotePath=false status --porcelain=v1 --untracked-files=all -- . 2>/dev/null |
+                awk -v prefix="$prefix" '{
+                    code = substr($0, 1, 2); path = substr($0, 4)
+                    if (code ~ /^R/) sub(/^.* -> /, "", path)
+                    if (index(path, prefix) == 1) path = substr(path, length(prefix) + 1)
+                    printf "%s\t%s\n", code, path
+                }') \
+            <(git -c core.quotePath=false ls-files --cached --others --exclude-standard --deduplicate 2>/dev/null)
+    else
+        local prune=() name
+        for name in "${PRUNE[@]}"; do prune+=(-name "$name" -o); done
+        find . -mindepth 1 -maxdepth 8 \( "${prune[@]::${#prune[@]}-1}" \) -prune -o -type f -print 2>/dev/null |
+            sed 's|^\./|  \t|'
+    fi | head -n "$MAX_FILES"
+}
+
+list_entries() {
+    local dir
+    dir=$(devdash_cwd)
+    cd "$dir" || return
+    local mode
+    devdash_read mode "$MODE"
+    if [[ $mode == flat ]]; then
+        entries | awk -F '\t' -v root="$dir" -v dim="$c_dim" -v fg="$c_fg" -v reset="$c_reset" \
+            -v amber="$c_amber" -v green="$c_green" -v red="$c_red" -v cyan="$c_cyan" -v lime="$c_lime" '{
+            code = $1; path = $2
+            if (code == "??") mark = cyan "?"
+            else if (code ~ /U/) mark = red "!"
+            else if (code ~ /D/) mark = red "D"
+            else if (code ~ /^R/) mark = lime "R"
+            else if (code ~ /^A/) mark = green "A"
+            else if (code ~ /M/) mark = amber "M"
+            else mark = " "
+            i = match(path, /[^\/]*$/)
+            name = (i > 1) ? dim substr(path, 1, i - 1) fg substr(path, i) : fg path
+            printf "%s/%s\tfile\t%s\t%s %s%s\n", root, path, path, mark, name, reset
+        }'
+    else
+        entries | DEVDASH_TREE_PALETTE="$TREE_PALETTE" /usr/bin/python3 "$TREE" "$dir" "$DEVDASH_EXPANDED"
+    fi
+}
+
+list_label() {
+    local dir branch
+    dir=$(devdash_cwd)
+    branch=$(devdash_git_branch "$dir")
+    printf ' %s %s' "$(devdash_pretty_path "$dir")" "${branch:+· git:$branch }"
+}
+
+# unfold or fold a directory (relative path) of the tree: directories are folded unless they are in the expanded list
+toggle_directory() {
+    local path=$1
+    touch "$DEVDASH_EXPANDED"
+    if grep -qxF -- "$path" "$DEVDASH_EXPANDED"; then
+        grep -vxF -- "$path" "$DEVDASH_EXPANDED" | devdash_write "$DEVDASH_EXPANDED"
+    else
+        { cat "$DEVDASH_EXPANDED"; printf '%s\n' "$path"; } | devdash_write "$DEVDASH_EXPANDED"
+    fi
+}
+
+is_expanded() {
+    grep -qxF -- "$1" "$DEVDASH_EXPANDED" 2>/dev/null
+}
+
+# position (1-based) of an entry in the list, by its relative path
+position_of() {
+    list_entries | awk -F '\t' -v path="$1" '$3 == path { print NR; exit }'
+}
+
+# fzf actions of a key on an entry (TYPE: dir or file; PATH: relative; INDEX: 0-based position in the list)
+key_action() {
+    local key=$1 type=$2 path=$3 index=$4 parent position editor root
+    editor=${VISUAL:-${EDITOR:-nano}}
+    root=$(devdash_cwd)
+    local reload_here="reload-sync('$SELF' --list)+pos($((index + 1)))"
+
+    if [[ ${FZF_INPUT_STATE-} != hidden ]]; then
+        case $key in
+        enter) [[ $type == dir ]] && echo "clear-query" || echo "execute-silent('$DEVDASH_BIN/devdash-switch' viewer)" ;;
+        left) echo "backward-char" ;;
+        right) echo "forward-char" ;;
+        # hiding the filter: the movement keys move again
+        esc) [[ -n ${FZF_QUERY-} ]] && echo "clear-query" || echo "hide-input+rebind($MOVES)" ;;
+        *) echo "put($key)" ;;
+        esac
+        return
+    fi
+
+    case $key in
+    # showing the filter: the movement keys are typed (fzf's default) until it's hidden
+    / ) echo "show-input+unbind($MOVES)" ;;
+    r) echo "reload('$SELF' --list)+transform-list-label('$SELF' --label)" ;;
+    v) echo "execute-silent('$DEVDASH_BIN/devdash-switch' viewer)" ;;
+    \?) echo "execute-silent('$DEVDASH_BIN/devdash-switch' --help)" ;;
+    e) [[ $type == file ]] && echo "execute-silent('$DEVDASH_BIN/devdash-viewer' --edit $(printf %q "$root/$path"))" ;;
+    o) echo "execute-silent(code --reuse-window $(printf %q "$root/$path"))" ;;
+    y) echo "execute-silent(printf %s $(printf %q "$root/$path") | xclip -selection clipboard)" ;;
+    enter)
+        if [[ $type == dir ]]; then
+            toggle_directory "$path"
+            echo "$reload_here"
+        else
+            echo "execute-silent('$DEVDASH_BIN/devdash-switch' viewer)"
+        fi
+        ;;
+    l | right)
+        if [[ $type == file ]]; then
+            echo "execute-silent('$DEVDASH_BIN/devdash-switch' viewer)"
+        elif is_expanded "$path"; then
+            echo "down"
+        else
+            toggle_directory "$path"
+            echo "$reload_here"
+        fi
+        ;;
+    h | left)
+        if [[ $type == dir ]] && is_expanded "$path"; then
+            toggle_directory "$path"
+            echo "$reload_here"
+        elif [[ $path == */* ]]; then
+            parent=${path%/*}
+            position=$(position_of "$parent")
+            [[ -n $position ]] && echo "pos($position)"
+        fi
+        ;;
+    esc) ;;
+    esac
+    return 0
+}
+
+case ${1-} in
+--list)
+    list_entries
+    exit 0
+    ;;
+--label)
+    list_label
+    exit 0
+    ;;
+--select)
+    printf '%s\n' "${2-}" | devdash_write "$DEVDASH_SELECTED"
+    exit 0
+    ;;
+--key)
+    key_action "${2-}" "${3-}" "${4-}" "${5:-0}"
+    exit 0
+    ;;
+--query)
+    # the tree while the filter is empty, the flat list of files while searching
+    want=tree
+    [[ -n ${2-} ]] && want=flat
+    devdash_read mode "$MODE"
+    if [[ $mode != "$want" ]]; then
+        printf '%s\n' "$want" >"$MODE"
+        echo "reload('$SELF' --list)"
+    fi
+    exit 0
+    ;;
+"") ;;
+*)
+    echo "devdash-files: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac
+
+# the pane needs a terminal (never start fzf without one)
+[[ -t 0 && -t 1 ]] || {
+    echo "devdash-files: it must run in a terminal" >&2
+    exit 1
+}
+
+# random api key, so only this user can send actions to the fzf server
+FZF_API_KEY=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+export FZF_API_KEY
+printf '%s\n' "$FZF_API_KEY" | devdash_write "$DEVDASH_KEY"
+chmod 600 "$DEVDASH_KEY"
+printf 'tree\n' >"$MODE"
+trap 'rm -f "$DEVDASH_PORT" "$DEVDASH_KEY"' EXIT
+
+# keys of the tree: the movement ones are fzf actions (no process on each key; / unbinds them so they're typed in the
+# filter, esc binds them again), the rest go through --key, which knows if the filter is shown (then they're typed)
+keys=(--bind "j:down,k:up,g:first,G:last")
+for key in enter left right esc h l e o y v r / '?'; do
+    keys+=(--bind "$key:transform('$SELF' --key '$key' {2} {3} {n})")
+done
+# the selected entry, for the viewer (on each move: written in place, without starting this script; atomic, so the
+# viewer never reads it half written)
+select_action="execute-silent(printf '%s\\n' {1} > '$DEVDASH_SELECTED.tmp' && mv -f '$DEVDASH_SELECTED.tmp' '$DEVDASH_SELECTED')"
+
+run_fzf() {
+    fzf "${DEVDASH_FZF_STYLE[@]}" \
+        --listen-unsafe=127.0.0.1:0 \
+        --with-shell 'bash -c' \
+        --delimiter $'\t' --with-nth 4 --scheme path --tiebreak 'length,end' \
+        --input-label ' filter ' \
+        --header " $(devdash_hints ⏎ view e edit / search "?" keys)" --no-input \
+        --bind "start:execute-silent(printf '%s\n' \"\$FZF_PORT\" > '$DEVDASH_PORT')+reload('$SELF' --list)+transform-list-label('$SELF' --label)" \
+        --bind "change:transform('$SELF' --query {q})" \
+        --bind "focus:$select_action" \
+        --bind "result:$select_action" \
+        "${keys[@]}"
+}
+
+# fzf is opened again if it's closed (ctrl-c), so the pane never ends
+while :; do
+    run_fzf
+    sleep 0.3
+done

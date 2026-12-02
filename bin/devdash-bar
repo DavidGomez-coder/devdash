@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# devdash-bar: the top bar of the dashboard (tmux status line, refreshed every few seconds)
+#
+#   devdash-bar --left    brand, project and git branch of the shell pane directory
+#   devdash-bar --right   cpu, memory, load, containers, battery and clock
+#
+# Which items each side shows, and their order, come from [bar] of devdash.conf; the colors from its theme.
+#
+# It prints tmux styles (#[...]), not terminal escapes. It reads /proc and /sys with bash builtins, and the containers
+# from the docker snapshot the monitor shares (devdash_docker_ps), so a refresh starts almost no process
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+CPU_SAMPLE="$DEVDASH_STATE/cpu.sample"
+
+# bar colors (the theme)
+DIM=${DEVDASH_COLOR[dim]} TEXT=${DEVDASH_COLOR[fg]} GREEN=${DEVDASH_COLOR[accent]} AMBER=${DEVDASH_COLOR[warn]}
+RED=${DEVDASH_COLOR[error]}
+
+# cpu usage since the previous call (from /proc/stat)
+cpu_percent() {
+    local _ user nice system idle iowait irq softirq steal total busy prev_total="" prev_busy=""
+    read -r _ user nice system idle iowait irq softirq steal _ </proc/stat
+    total=$((user + nice + system + idle + iowait + irq + softirq + steal))
+    busy=$((total - idle - iowait))
+    { read -r prev_total prev_busy <"$CPU_SAMPLE"; } 2>/dev/null
+    printf '%s %s\n' "$total" "$busy" >"$CPU_SAMPLE"
+    if [[ -n $prev_total ]] && ((total > prev_total)); then
+        echo $(((busy - prev_busy) * 100 / (total - prev_total)))
+    else
+        echo 0
+    fi
+}
+
+memory_percent() {
+    local key value total=0 available=0
+    while read -r key value _; do
+        case $key in
+        MemTotal:) total=$value ;;
+        MemAvailable:)
+            available=$value
+            break
+            ;;
+        esac
+    done </proc/meminfo
+    echo $(((total - available) * 100 / (total > 0 ? total : 1)))
+}
+
+# color of a percentage: green, amber from 70, red from 90
+level() {
+    if (($1 >= 90)); then echo "$RED"; elif (($1 >= 70)); then echo "$AMBER"; else echo "$GREEN"; fi
+}
+
+# a metric: its name dim, its value colored
+metric() {
+    printf '#[fg=%s]%s #[fg=%s,bold]%s#[nobold]  ' "$DIM" "$1" "$2" "$3"
+}
+
+# battery level and state (nothing on machines without one): ↑ charging, ↓ discharging, ✓ full, = plugged but not
+# charging; the level red under 20%, amber under 40% while discharging
+battery() {
+    local supply capacity="" status="" symbol color
+    for supply in /sys/class/power_supply/BAT*; do
+        [[ -r $supply/capacity ]] && break
+    done
+    [[ -r ${supply-}/capacity ]] || return 0
+    read -r capacity <"$supply/capacity"
+    { read -r status <"$supply/status"; } 2>/dev/null
+    case $status in
+    Charging) symbol="↑" color=$GREEN ;;
+    Discharging)
+        symbol="↓"
+        if ((capacity < 20)); then color=$RED; elif ((capacity < 40)); then color=$AMBER; else color=$TEXT; fi
+        ;;
+    Full) symbol="✓" color=$GREEN ;;
+    *) symbol="=" color=$TEXT ;;
+    esac
+    metric bat "$color" "$capacity% $symbol"
+}
+
+# the items of the left side
+item_left() {
+    case $1 in
+    brand) printf '#[fg=%s,bg=%s,bold] ◆ devdash #[fg=%s,bg=%s,nobold] ' "${DEVDASH_COLOR[bg]}" "$GREEN" "$GREEN" \
+        "${DEVDASH_COLOR[surface]}" ;;
+    project) printf '#[fg=%s,bold]%s#[nobold] ' "${DEVDASH_COLOR[bright]}" "${TOP##*/}" ;;
+    branch) [[ -n $BRANCH ]] && printf '#[fg=%s]on #[fg=%s]%s ' "$DIM" "${DEVDASH_COLOR[accent2]}" "$BRANCH" ;;
+    esac
+    return 0
+}
+
+left() {
+    local dir item items
+    dir=$(devdash_cwd)
+    TOP="" BRANCH=""
+    # project (repository root) and branch in one git call; outside of git, the directory
+    if [[ " ${DEVDASH_CONF[bar.left]-} " == *" project "* || " ${DEVDASH_CONF[bar.left]-} " == *" branch "* ]]; then
+        { read -r TOP && read -r BRANCH; } < <(git -C "$dir" rev-parse --show-toplevel --abbrev-ref HEAD 2>/dev/null)
+    fi
+    [[ -n $TOP ]] || TOP=$dir
+    [[ $BRANCH == HEAD ]] && BRANCH="detached"
+    devdash_conf_words items bar.left
+    for item in "${items[@]}"; do item_left "$item"; done
+}
+
+# the items of the right side
+item_right() {
+    local value running total
+    case $1 in
+    cpu)
+        value=$(cpu_percent)
+        metric cpu "$(level "$value")" "$value%"
+        ;;
+    mem)
+        value=$(memory_percent)
+        metric mem "$(level "$value")" "$value%"
+        ;;
+    load)
+        read -r value _ </proc/loadavg
+        metric load "$TEXT" "$value"
+        ;;
+    docker)
+        devdash_docker_counts || return 0
+        read -r running total <<<"$DEVDASH_OUT"
+        metric docker "$([[ $running -lt $total ]] && echo "$AMBER" || echo "$GREEN")" "$running/$total"
+        ;;
+    battery) battery ;;
+    clock) printf '#[fg=%s,bg=%s,bold] %(%H:%M)T ' "${DEVDASH_COLOR[bright]}" "${DEVDASH_COLOR[accent_dim]}" -1 ;;
+    esac
+    return 0
+}
+
+right() {
+    local item items
+    devdash_conf_words items bar.right
+    for item in "${items[@]}"; do item_right "$item"; done
+}
+
+case ${1-} in
+--left) left ;;
+--right) right ;;
+*)
+    echo "devdash-bar: use --left or --right" >&2
+    exit 2
+    ;;
+esac

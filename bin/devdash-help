@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# devdash help: the keys of the dashboard (shown in a tmux popup with alt-? or ctrl-space ?)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+title() { printf '\n %s%s%s\n' "$c_bold$c_green" "$1" "$c_reset"; }
+key() { printf '   %s%-18s%s %s%s%s\n' "$c_lime" "$1" "$c_reset" "$c_fg" "$2" "$c_reset"; }
+
+# the keys of an action of devdash.conf, as they're typed ("-" if it has none)
+keys_of() {
+    local section=$1 action=$2 key labels=() prefix=""
+    [[ $section == prefix-keys || $section == command-keys ]] &&
+        prefix="$(devdash_key_label "${DEVDASH_CONF[prefix-keys.prefix]:-C-Space}") "
+    for key in ${DEVDASH_CONF[$section.$action]-}; do labels+=("$prefix$(devdash_key_label "$key")"); done
+    ((${#labels[@]})) || labels=(-)
+    local IFS=" "
+    printf '%s' "${labels[*]}"
+}
+
+{
+    printf ' %s◆ devdash keys%s   %sq / esc close · they come from devdash.conf (%s customizes them)%s\n' \
+        "$c_bold$c_bright" "$c_reset" "$c_dim" "$(keys_of keys customize)" "$c_reset"
+
+    title "anywhere  (the line below the top bar shows the keys of the active pane)"
+    key "$(keys_of keys pane_left) $(keys_of keys pane_right)" "pane on the left / right"
+    key "$(keys_of keys switch_side)" "switch the view of the side: files ⇄ shell, monitor ⇄ system"
+    key "$(keys_of keys next_window)" "next window: the dashboard ⇄ the container shells and commands"
+    key "$(keys_of keys zoom)" "zoom the pane (full screen) / back"
+    key "$(keys_of keys help)" "this help (? in the tree and the monitor)"
+    key "$(keys_of keys customize)" "customize: colors, layout, tabs, keys, commands"
+    key "$(keys_of keys files) $(keys_of keys shell)" "files, shell"
+    key "$(keys_of keys monitor) $(keys_of keys system)" "monitor, system"
+    title "after the prefix ($(devdash_key_label "${DEVDASH_CONF[prefix-keys.prefix]:-C-Space}"))"
+    line=""
+    for action in tree viewer shell monitor system docker git ports k8s commands next_window zoom help customize; do
+        value=${DEVDASH_CONF[prefix-keys.$action]-}
+        [[ -n $value ]] && line+="${c_lime}${value%% *}${c_reset} ${c_muted}${action//_/ }${c_reset}  "
+    done
+    printf '   %s\n' "$line"
+    commands=()
+    for entry in "${!DEVDASH_CONF[@]}"; do
+        [[ $entry == command-keys.* && -n ${DEVDASH_CONF[commands.${entry#command-keys.}]-} ]] && commands+=("${entry#command-keys.}")
+    done
+    if ((${#commands[@]})); then
+        title "your commands"
+        for name in $(printf '%s\n' "${commands[@]}" | sort); do
+            key "$(keys_of command-keys "$name")" "$name: ${DEVDASH_CONF[commands.$name]}"
+        done
+    fi
+
+    title "tree (files)"
+    key "j k  g G" "move, first / last"
+    key "l →  /  h ←" "unfold or go in, view a file  /  fold or go to the parent"
+    key "⏎" "fold / unfold, view a file"
+    key "e  o  y" "edit (in the viewer), open in vscode, copy the path"
+    key "v  r" "go to the viewer, reload"
+    key "/  esc" "search (every key is typed) / end it"
+
+    title "viewer"
+    key "↑ ↓ wheel  ← →" "scroll, scroll sideways; ← at the left edge goes back to the tree"
+    key "/ n N  g G" "search, start / end"
+
+    title "monitor"
+    key "tab  ← →" "next / previous tab: docker, git, ports, k8s"
+    key "[  ]" "previous / next subtab: git changes · commits, k8s pods · deployments · services"
+    key "j k  g G  J K" "move, first / last, scroll the details"
+    key "/  esc  r" "filter / end it, refresh"
+    key "1  2" "monitor ⇄ system (btop), on the monitor side"
+    key "docker" "⏎ shell + logs  l logs  s stats  i inspect  R restart  x stop/start"
+    key "" "project:  ⏎ fold  l logs  f level (all, warnings, errors)"
+    key "git" "⏎ edit / show commit  a stage  u unstage  o vscode  y copy"
+    key "ports" "⏎ open  y copy url  l logs  e shell + logs  x stop process"
+    key "k8s" "c kubeconfig and context  n namespace"
+    key "" "⏎ shell + logs  l logs  i describe  R restart"
+    key "commands" "⏎ run (in its own window)  e edit  y copy"
+
+    title "container shell window"
+    key "exit  ctrl-d" "leave the shell: the window closes"
+    key "$(keys_of keys next_window)" "back to the dashboard (the shell keeps open)"
+
+    title "notifications"
+    printf '   %scontainers that exit with errors, restart in a loop, become unhealthy or run out of memory%s\n' \
+        "$c_fg" "$c_reset"
+} | less --RAW-CONTROL-CHARS --chop-long-lines --prompt=' q close' --clear-screen

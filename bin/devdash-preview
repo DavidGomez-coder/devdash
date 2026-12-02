@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# devdash preview: prints the preview of a file, for the preview window of the files pane (fzf --preview)
+#
+#   devdash-preview FILE
+#
+# The first 3 lines are a header (title bar, details and separator) that fzf keeps fixed while scrolling. Text is
+# highlighted with bat, directories with tree, and images, pdfs, archives and binaries with their own viewer
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+MAX_LINES=5000
+
+# size of the preview window (fzf gives it), or of the terminal
+COLS=${FZF_PREVIEW_COLUMNS:-$(tput cols 2>/dev/null || echo 100)}
+ROWS=${FZF_PREVIEW_LINES:-$(tput lines 2>/dev/null || echo 40)}
+
+# extensions of text files: their mime type isn't asked to `file` (the slowest step after bat)
+TEXT_EXTENSIONS=" py pyi md markdown rst txt toml ini cfg conf env yml yaml json jsonc js mjs cjs ts tsx jsx css scss html htm
+    xml svg sh bash zsh fish sql csv tsv lock log go rs rb java kt c h cc cpp hpp cs php vue svelte lua pl r tf hcl
+    proto graphql gitignore dockerignore editorconfig "
+
+# "4.7KB" in REPLY: one decimal, powers of 1024 (bash arithmetic, no numfmt)
+human_size() {
+    local size=$1 unit=0 divisor=1 tenths
+    local units=(B KB MB GB TB)
+    while ((size >= divisor * 1024 && unit < 4)); do
+        ((divisor *= 1024, unit += 1))
+    done
+    tenths=$(((size * 10 + divisor - 1) / divisor)) # rounded up, as numfmt
+    printf -v REPLY '%d.%d%s' "$((tenths / 10))" "$((tenths % 10))" "${units[unit]}"
+}
+
+# short name of the file type in REPLY: its language for code (from the mime type, or the extension for plain text)
+file_kind() {
+    local path=$1 mime=$2 kind name=${1##*/}
+    kind=${mime#*/}
+    kind=${kind#x-script.}
+    kind=${kind#x-}
+    if [[ $kind == plain && $name == *.* ]]; then
+        kind=${name##*.}
+    fi
+    kind=${kind,,}
+    # the language of the common extensions (their mime type isn't asked)
+    case $kind in
+    py | pyi) kind=python ;;
+    js | mjs | cjs) kind=javascript ;;
+    ts | tsx) kind=typescript ;;
+    sh | bash | zsh) kind=shellscript ;;
+    esac
+    REPLY=$kind
+}
+
+# git branch (GIT_BRANCH) and status of the entry (GIT_STATUS: modified, staged, untracked, added, deleted, renamed,
+# conflict or clean), both empty outside of git, in one git call
+git_info() {
+    local path=$1 dir line code="" first=1
+    GIT_BRANCH="" GIT_STATUS=""
+    if [[ -d $path ]]; then dir=$path; else dir=${path%/*}; fi
+    while IFS= read -r line; do
+        if ((first)); then
+            first=0
+            # "## branch...upstream", "## HEAD (no branch)", "## No commits yet on branch"
+            line=${line#\#\# }
+            line=${line%%...*}
+            line=${line#No commits yet on }
+            [[ $line == "HEAD (no branch)" ]] && line=""
+            GIT_BRANCH=$line
+            GIT_STATUS=clean
+            continue
+        fi
+        code=${line:0:2}
+        break
+    done < <(git -C "$dir" -c core.quotePath=false status --porcelain=v1 --branch --untracked-files=all -- "$path" 2>/dev/null)
+    [[ -n $GIT_STATUS && -n $code ]] || return 0
+    case $code in
+    "??") GIT_STATUS=untracked ;;
+    UU | AA | DD | U? | ?U) GIT_STATUS=conflict ;;
+    A?) GIT_STATUS=added ;;
+    R?) GIT_STATUS=renamed ;;
+    ?D | D?) GIT_STATUS=deleted ;;
+    ?M) GIT_STATUS=modified ;;
+    M?) GIT_STATUS=staged ;;
+    *) GIT_STATUS=changed ;;
+    esac
+}
+
+# header: title bar (name, directory and git status), details line and separator
+header() {
+    local path=$1 details=$2 name dir="" badge="" plain_badge="" color left_len pad
+    path=${path%/}
+    name=${path##*/}
+    [[ $path == */* ]] && dir=${path%/*}
+    dir=${dir:-/}
+    [[ $dir == "$HOME"* ]] && dir="~${dir#"$HOME"}"
+    if [[ -n $GIT_STATUS ]]; then
+        case $GIT_STATUS in
+        clean) color=$c_dim ;;
+        modified) color=$c_amber ;;
+        staged | added) color=$c_green ;;
+        untracked) color=$c_cyan ;;
+        renamed) color=$c_lime ;;
+        *) color=$c_red ;;
+        esac
+        plain_badge="● $GIT_STATUS"
+        badge="$color$plain_badge"
+    fi
+
+    left_len=$((3 + ${#name} + 2 + ${#dir}))
+    pad=$((COLS - left_len - ${#plain_badge} - 1))
+    ((pad < 1)) && pad=1
+
+    printf '%s%s %s▌%s%s%s  %s%s%*s%s %s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$name" "$c_reset$c_bar_bg" \
+        "$c_muted" "$dir" "$pad" "" "$badge" "$c_reset"
+    printf ' %s%s%s\n' "$c_muted" "$details" "$c_reset"
+    devdash_rule "$COLS"
+}
+
+render() {
+    local path=$1 entries
+    [[ -e $path ]] || return 0
+    git_info "$path"
+
+    if [[ -d $path ]]; then
+        shopt -s nullglob dotglob
+        entries=("$path"/*)
+        shopt -u nullglob dotglob
+        header "$path" "directory · ${#entries[@]} entries${GIT_BRANCH:+ · git:$GIT_BRANCH}"
+        # the theme's colors, as in the files tree: directories bright accent, files text, executables accent, links
+        # info, broken links error (the sgr codes of the palette: "\e[38;2;r;g;bm" without "\e[" and "m")
+        LS_COLORS="di=1;${c_lime:2:-1}:fi=${c_fg:2:-1}:ex=${c_green:2:-1}:ln=${c_cyan:2:-1}:or=${c_red:2:-1}:mi=${c_red:2:-1}" \
+            tree -C -L 2 --dirsfirst --noreport -I '__pycache__|node_modules|.git|.venv|.mypy_cache|.ruff_cache' \
+            -- "$path" 2>/dev/null | tail -n +2
+        return
+    fi
+
+    local mime size mode mtime lines details name=${path##*/} extension=""
+    read -r size mode mtime < <(stat -c '%s %A %Y' -- "$path")
+    [[ $name == *.* ]] && extension=${name##*.}
+    extension=${extension,,}
+    if [[ -n $extension && $TEXT_EXTENSIONS == *" $extension "* ]] && ((size > 0)); then
+        mime=text/plain
+    elif ((size == 0)); then
+        mime=inode/x-empty
+    else
+        mime=$(file --brief --mime-type -- "$path")
+    fi
+    printf -v mtime '%(%Y-%m-%d %H:%M)T' "$mtime"
+    file_kind "$path" "$mime"
+    details="$REPLY"
+    human_size "$size"
+    details+=" · $REPLY · $mode · $mtime${GIT_BRANCH:+ · git:$GIT_BRANCH}"
+
+    case $mime in
+    text/* | application/json | application/xml | application/javascript | application/x-yaml | \
+        application/toml | application/x-sh | inode/x-empty | application/x-ndjson)
+        lines=$(wc -l <"$path")
+        header "$path" "$lines lines · $details"
+        batcat --color=always --paging=never --wrap=never --style=numbers,changes \
+            --theme="$DEVDASH_BAT_THEME" --line-range=":$MAX_LINES" -- "$path" 2>/dev/null || head -n "$MAX_LINES" -- "$path"
+        ((lines > MAX_LINES)) && printf '\n%s  … only the first %s lines%s\n' "$c_amber" "$MAX_LINES" "$c_reset"
+        ;;
+    image/*)
+        header "$path" "$details"
+        if command -v chafa >/dev/null; then
+            chafa --size="${COLS}x$((ROWS - 4))" -- "$path"
+        else
+            printf '%s  %s%s\n\n%s  install chafa to see images here (sudo apt install chafa)%s\n' \
+                "$c_fg" "$(file --brief -- "$path")" "$c_reset" "$c_dim" "$c_reset"
+        fi
+        ;;
+    application/pdf)
+        header "$path" "$details"
+        pdftotext -layout -l 10 -- "$path" - 2>/dev/null | head -n "$MAX_LINES"
+        ;;
+    application/zip | application/java-archive)
+        header "$path" "$details"
+        unzip -l -- "$path" 2>/dev/null
+        ;;
+    application/x-tar | application/gzip | application/x-xz | application/x-bzip2 | application/zstd)
+        header "$path" "$details"
+        tar -tvf "$path" 2>/dev/null | head -n "$MAX_LINES"
+        ;;
+    *)
+        header "$path" "binary · $details"
+        od -A x -t x1z -v -N 4096 -- "$path" | sed "s/>\(.*\)<$/${c_dim}>\1<${c_reset}/"
+        ;;
+    esac
+}
+
+render "${1-}"

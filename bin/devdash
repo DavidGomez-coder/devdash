@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# devdash: opens the dashboard in tilix, full screen, in the given directory (by default the start one of devdash.conf, or
+# the last one used); if it's already running (hidden), it's shown as it was
+#
+#   ┌──── files  shell ────────────┬─── viewer ──────────────┬─── monitor  system ───┐
+#   │ tree of the files (fzf)      │ selected file (less -S) │ docker · git · ports  │
+#   └──────────────────────────────┴─────────────────────────┴───────────────────────┘
+#
+# The panes are tmux ones (see devdash-tmux and devdash.conf); tilix only shows one terminal with the DevDash profile
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+# the directory: the given one; for the start directory ([session] start_dir, what ctrl+alt+t opens) or none, the last
+# one used if [session] restore is on
+start_dir=${DEVDASH_CONF[session.start_dir]:-$HOME}
+start_dir=${start_dir/#\~/$HOME}
+dir=$(realpath -- "${1:-$start_dir}") || exit 1
+[[ -d $dir ]] || { echo "devdash: $dir is not a directory" >&2; exit 1; }
+if devdash_conf_on session.restore && [[ $dir == "$(realpath -- "$start_dir" 2>/dev/null)" ]]; then
+    devdash_read last "$DEVDASH_CWD"
+    [[ -d $last ]] && dir=$last
+fi
+
+# a tilix session with one terminal (a session opens its own window, a plain command could open a tab)
+session="$DEVDASH_STATE/session.json"
+devdash_read profile "$DEVDASH_CONFIG/tilix-profile-uuid"
+[[ -n $profile ]] || { echo "devdash: no tilix profile in $DEVDASH_CONFIG/tilix-profile-uuid" >&2; exit 1; }
+jq -n --arg dir "$dir" --arg command "$DEVDASH_BIN/devdash-tmux $(printf %q "$dir")" \
+    --arg profile "$profile" '{
+    child: {
+        type: "Terminal", directory: $dir, overrideCommand: $command, profile: $profile, title: "devdash",
+        readOnly: false, synchronizedInput: false, uuid: "7d0d5f3e-2b8a-4c1e-9a51-0f3b6c2e1a10", width: 1920, height: 1080
+    },
+    name: "devdash", type: "Session", version: "1.0", synchronizedInput: false,
+    uuid: "7d0d5f3e-2b8a-4c1e-9a51-0f3b6c2e1a00", width: 1920, height: 1080
+}' >"$session" || exit 1
+
+# full screen (f11 in tilix leaves it)
+exec tilix --full-screen --session "$session" >/dev/null 2>&1

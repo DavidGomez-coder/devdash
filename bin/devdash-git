@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# devdash git: the changed files and the last commits of the shell pane repository, and their diffs (the git tab of the
+# monitor)
+#
+#   devdash-git --list [MODE]    print the changed files ("<path>\t<status>\t<colored row>", relative to the repo root)
+#                                and the last commits ("<hash>\tcommit\t<colored row>")
+#   devdash-git --preview PATH   print the diff of a file (staged and unstaged), or the file if it's untracked
+#   devdash-git --show HASH      print a commit: its message, stats and diff
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+COMMITS=15
+
+repo_root() {
+    git -C "$(devdash_cwd)" rev-parse --show-toplevel 2>/dev/null
+}
+
+# MODE: changes (the changed files), commits (the last ones) or all (both, the commits after a separator)
+list_changes() {
+    local mode=${1:-all} root
+    root=$(repo_root) || return 0
+    if [[ $mode == commits ]]; then
+        printf '%s\t%s\t  %s%-9s %s%s\n' "-" "-" "$c_dim" "COMMIT" "SUBJECT" "$c_reset"
+        list_commits "$root"
+        return
+    fi
+    printf '%s\t%s\t  %s%-10s %s%s\n' "-" "-" "$c_dim" "STATUS" "FILE" "$c_reset"
+    git -C "$root" -c core.quotePath=false status --porcelain=v1 --untracked-files=all 2>/dev/null |
+        awk -v green="$c_green" -v amber="$c_amber" -v red="$c_red" -v cyan="$c_cyan" -v lime="$c_lime" \
+            -v dim="$c_dim" -v fg="$c_fg" -v reset="$c_reset" '{
+            code = substr($0, 1, 2); path = substr($0, 4)
+            if (code ~ /^R/) sub(/^.* -> /, "", path)
+            if (code == "??") { text = "new"; color = cyan }
+            else if (code ~ /U/ || code == "AA" || code == "DD") { text = "conflict"; color = red }
+            else if (code ~ /D/) { text = "deleted"; color = red }
+            else if (substr(code, 2, 1) != " ") { text = "modified"; color = amber }
+            else if (code ~ /^R/) { text = "renamed"; color = lime }
+            else { text = "staged"; color = green }
+            # staged: the index column is set and the worktree one is clean
+            mark = (substr(code, 1, 1) != " " && substr(code, 1, 1) != "?") ? green "●" : dim "○"
+            i = match(path, /[^\/]*$/)
+            name = (i > 1) ? dim substr(path, 1, i - 1) fg substr(path, i) : fg path
+            printf "%s\t%s\t%s %s%-10s %s%s\n", path, code, mark, color, text, name, reset
+        }'
+    [[ $mode == changes ]] && return
+    # the last commits, after a separator line
+    printf '%s\t%s\t%s%s%s\n' "-" "section" "$c_dim" "── last commits ─────────────" "$c_reset"
+    list_commits "$root"
+}
+
+list_commits() {
+    git -C "$1" log -n "$COMMITS" \
+        --format="%h%x09commit%x09${c_amber}●${c_reset} ${c_amber}%h${c_reset}  ${c_fg}%<(60,trunc)%s${c_reset} ${c_dim}%ar · %an${c_reset}" \
+        2>/dev/null
+}
+
+show_commit() {
+    local root=$1 hash=$2
+    git -C "$root" show --color=always --stat --patch --format="${c_amber}%H${c_reset}%n${c_bright}%s${c_reset}%n${c_muted}%an · %ad · %ar${c_reset}%n%n%b" \
+        "$hash" 2>/dev/null
+}
+
+preview_change() {
+    local root=$1 path=$2 staged unstaged
+    if ! git -C "$root" ls-files --error-unmatch -- "$path" &>/dev/null; then
+        printf '%s new file%s\n' "$c_cyan" "$c_reset"
+        batcat --color=always --style=numbers --theme="$DEVDASH_BAT_THEME" --line-range=:500 -- "$root/$path" 2>/dev/null
+        return
+    fi
+
+    staged=$(git -C "$root" diff --cached --color=always -- "$path")
+    unstaged=$(git -C "$root" diff --color=always -- "$path")
+    [[ -n $staged$unstaged ]] || printf '%s no changes%s\n' "$c_dim" "$c_reset"
+    [[ -n $staged ]] && printf '%s● staged%s\n%s\n\n' "$c_green" "$c_reset" "$staged"
+    [[ -n $unstaged ]] && printf '%s○ not staged%s\n%s\n' "$c_amber" "$c_reset" "$unstaged"
+    return 0
+}
+
+case ${1-} in
+--list) list_changes "${2-all}" ;;
+--preview) preview_change "$(repo_root)" "${2-}" ;;
+--show) show_commit "$(repo_root)" "${2-}" ;;
+*)
+    echo "devdash-git: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac

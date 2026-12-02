@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# devdash monitor pane: docker, git, ports, kubernetes and your commands as tabs of one interactive list (fzf),
+# refreshed every few seconds while it can be seen. Which tabs, their order, the refresh and the height of the details
+# come from [monitor] of devdash.conf
+#
+#   devdash-monitor                      run the pane
+#   devdash-monitor --list               print the objects of the current tab
+#                                        ("<tab>\t<key>\t<kind>\t<a>\t<b>\t<colored row>", after one header line)
+#   devdash-monitor --header             print the tabs, their summary and the keys of the current tab
+#   devdash-monitor --tab NAME|next|prev switch the tab (prints the fzf actions to show it)
+#   devdash-monitor --preview TAB KEY KIND A B   print the details of an object
+#   devdash-monitor --key K TAB KEY KIND A B     print the fzf actions of a key on an object
+#
+# Normal mode (the filter hidden): j k g G move, J K scroll the details, left / right switch the tab, letters are
+# actions. `/` shows the filter: then every key is typed (and fzf's editing keys work) until esc hides it again. The
+# objects and their actions come from devdash-docker, devdash-git, devdash-ports, devdash-k8s and devdash-logs
+#
+# The refresh only runs while the pane is in the dashboard window and someone looks at it, and only reloads the list
+# when it has changed (so an idle dashboard costs almost nothing)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+SELF="$DEVDASH_BIN/devdash-monitor"
+DOCKER="$DEVDASH_BIN/devdash-docker"
+GIT="$DEVDASH_BIN/devdash-git"
+PORTS="$DEVDASH_BIN/devdash-ports"
+LOGS="$DEVDASH_BIN/devdash-logs"
+K8S="$DEVDASH_BIN/devdash-k8s"
+COMMANDS="$DEVDASH_BIN/devdash-commands"
+ALL_TABS=(docker git ports k8s commands)
+TABS=()
+for tab in ${DEVDASH_CONF[monitor.tabs]-}; do
+    [[ " ${ALL_TABS[*]} " == *" $tab "* && " ${TABS[*]} " != *" $tab "* ]] && TABS+=("$tab")
+done
+((${#TABS[@]})) || TABS=(docker)
+# letters bound in normal mode (typed in the filter while it's shown): movement (j k g G, J K for the details) and
+# actions; no action uses a movement letter
+LETTERS=(a c e f i l n o r s u x y R / j k g G J K '[' ']' '?')
+# the movement ones, bound as fzf actions
+MOVES="j,k,g,G,J,K"
+REFRESH_SECONDS=${DEVDASH_CONF[monitor.refresh]-4}
+[[ $REFRESH_SECONDS =~ ^[0-9]+(\.[0-9]+)?$ ]] || REFRESH_SECONDS=4
+DETAILS=${DEVDASH_CONF[monitor.details]-55%}
+[[ $DETAILS =~ ^[0-9]+%?$ ]] || DETAILS=55%
+# subtabs of the tabs that have them ([ and ] switch them), and the file that keeps the one shown (k8s shares it with
+# devdash-k8s, as its kind)
+declare -A SUBTABS=([git]="changes commits" [k8s]="pods deployments services")
+declare -A SUBTAB_FILE=([git]="$DEVDASH_SAVED/monitor-subtab-git" [k8s]="$DEVDASH_SAVED/k8s-kind")
+MONITOR_PORT="$DEVDASH_STATE/monitor-port"
+MONITOR_KEY="$DEVDASH_STATE/monitor-key"
+# last list and header sent by the refresh (fzf reloads them from here)
+LIST_FILE="$DEVDASH_STATE/monitor.list"
+HEADER_FILE="$DEVDASH_STATE/monitor.header"
+
+current_tab() {
+    local tab
+    devdash_read tab "$DEVDASH_MONITOR_TAB"
+    [[ " ${TABS[*]} " == *" $tab "* ]] || tab=${TABS[0]}
+    printf '%s\n' "$tab"
+}
+
+# subtab shown in a tab (its first one by default; nothing for a tab without subtabs)
+current_subtab() {
+    local tab=$1 subtab
+    [[ -n ${SUBTABS[$tab]-} ]] || return 0
+    devdash_read subtab "${SUBTAB_FILE[$tab]}"
+    [[ " ${SUBTABS[$tab]} " == *" $subtab "* ]] || subtab=${SUBTABS[$tab]%% *}
+    printf '%s\n' "$subtab"
+}
+
+# fzf actions that show the previous / next subtab of the current tab
+show_subtab() {
+    local direction=$1 tab subtabs current i count target
+    tab=$(current_tab)
+    [[ -n ${SUBTABS[$tab]-} ]] || return 0
+    read -r -a subtabs <<<"${SUBTABS[$tab]}"
+    current=$(current_subtab "$tab")
+    count=${#subtabs[@]}
+    for i in "${!subtabs[@]}"; do [[ ${subtabs[i]} == "$current" ]] && break; done
+    if [[ $direction == next ]]; then target=${subtabs[$(((i + 1) % count))]}; else target=${subtabs[$(((i + count - 1) % count))]}; fi
+    printf '%s\n' "$target" | devdash_write "${SUBTAB_FILE[$tab]}"
+    echo "reload('$SELF' --list)+first+transform-header('$SELF' --header)"
+}
+
+list_objects() {
+    local tab
+    tab=$(current_tab)
+    case $tab in
+    docker) "$DOCKER" --list | awk -F '\t' -v OFS='\t' '{ print "docker", $1, $2, "-", "-", $3 }' ;;
+    git) "$GIT" --list "$(current_subtab git)" | awk -F '\t' -v OFS='\t' '{
+            kind = ($2 == "commit" || $2 == "section") ? $2 : "file"
+            print "git", $1, kind, $2, "-", $3
+        }' ;;
+    ports) "$PORTS" --list | awk -F '\t' -v OFS='\t' '{ print "ports", $1, $2, $3, $4, $5 }' ;;
+    k8s) "$K8S" --list | awk -F '\t' -v OFS='\t' '{ print "k8s", $1, $2, "-", "-", $3 }' ;;
+    commands) "$COMMANDS" --list | awk -F '\t' -v OFS='\t' '{ print "commands", $1, $2, "-", "-", $3 }' ;;
+    esac
+}
+
+# summary of a tab for the tabs line, as "<text>\t<state>" (state: ok, warn or none). The tabs not shown are saved for
+# a while: only the shown one has to be fresh
+summary() {
+    local tab=$1 running total count lines
+    case $tab in
+    docker)
+        devdash_docker_counts || return 0
+        read -r running total <<<"$DEVDASH_OUT"
+        printf '%s/%s\t%s\n' "$running" "$total" "$([[ $running -lt $total ]] && echo warn || echo ok)"
+        ;;
+    git)
+        devdash_cache "git-count" 4 git -C "$(devdash_cwd)" status --porcelain=v1 || return 0
+        count=0
+        [[ -n $DEVDASH_OUT ]] && { mapfile -t lines <<<"$DEVDASH_OUT"; count=${#lines[@]}; }
+        printf '%s\t%s\n' "$count" "$([[ $count -gt 0 ]] && echo warn || echo none)"
+        ;;
+    ports)
+        # the listening ports, read from /proc (no process)
+        devdash_listening_set
+        set -- $DEVDASH_OUT
+        printf '%s\tnone\n' "$#"
+        ;;
+    k8s)
+        devdash_cache "k8s-summary" 30 "$K8S" --summary || return 0
+        printf '%s\tnone\n' "$DEVDASH_OUT"
+        ;;
+    commands)
+        count=0
+        for lines in "${!DEVDASH_CONF[@]}"; do [[ $lines == commands.* && -n ${DEVDASH_CONF[$lines]} ]] && ((count += 1)); done
+        printf '%s\tnone\n' "$count"
+        ;;
+    esac
+}
+
+# what each tab shows, when it has no subtabs
+declare -A ABOUT=([docker]="containers by compose project" [ports]="listening tcp ports"
+    [commands]="your commands ([commands] of devdash.conf)")
+
+# keys of a tab
+tab_keys() {
+    case $1 in
+    docker) devdash_hints ⏎ "shell + logs" l logs s stats i inspect R restart x "stop/start" ;;
+    git) devdash_hints ⏎ "edit / show" a stage u unstage o vscode y copy ;;
+    ports) devdash_hints ⏎ open y "copy url" l logs e "shell + logs" x "stop process" ;;
+    k8s) devdash_hints c kubeconfig n namespace ⏎ "shell + logs" l logs i describe R restart ;;
+    commands) devdash_hints ⏎ run e "edit (customizer)" y "copy command" ;;
+    esac
+}
+
+# three lines: the tabs (the shown one highlighted, each one with its summary), the subtabs, the keys
+header() {
+    local tab current subtab shown line="" subtabs="" text state color
+    current=$(current_tab)
+    for tab in "${TABS[@]}"; do
+        IFS=$'\t' read -r text state < <(summary "$tab")
+        if [[ $tab == "$current" ]]; then
+            line+="${c_tab_bg}${c_tab_fg}${c_bold} ${tab}${text:+ $text} ${c_reset} "
+        else
+            case $state in warn) color=$c_amber ;; ok) color=$c_green ;; *) color=$c_dim ;; esac
+            line+=" ${c_muted}${tab}${c_reset}${text:+ ${color}${text}${c_reset}}  "
+        fi
+    done
+    line+="${c_dim}⇥ tab${c_reset}"
+
+    # the subtabs of the tab (the shown one highlighted), or what it shows (the header keeps its height)
+    if [[ -n ${SUBTABS[$current]-} ]]; then
+        shown=$(current_subtab "$current")
+        for subtab in ${SUBTABS[$current]}; do
+            if [[ $subtab == "$shown" ]]; then
+                subtabs+="${c_lime}${c_bold}● ${subtab}${c_reset}   "
+            else
+                subtabs+="${c_muted}○ ${subtab}${c_reset}   "
+            fi
+        done
+        subtabs+="${c_dim}[ ] switch${c_reset}"
+    else
+        subtabs="${c_dim}${ABOUT[$current]-}${c_reset}"
+        # docker: the keys of the project rows here, the ones of the containers below
+        [[ $current == docker ]] && subtabs+="  ${c_line}│${c_reset} ${c_dim}project${c_reset}  $(devdash_hints ⏎ fold l logs f level)"
+    fi
+    printf ' %s\n %s\n %s' "$line" "$subtabs" "$(tab_keys "$current")"
+}
+
+# fzf actions that show a tab
+show_tab() {
+    local target=$1 current index i
+    current=$(current_tab)
+    for i in "${!TABS[@]}"; do [[ ${TABS[i]} == "$current" ]] && index=$i; done
+    case $target in
+    next) target=${TABS[$(((index + 1) % ${#TABS[@]}))]} ;;
+    prev) target=${TABS[$(((index + ${#TABS[@]} - 1) % ${#TABS[@]}))]} ;;
+    esac
+    printf '%s\n' "$target" | devdash_write "$DEVDASH_MONITOR_TAB"
+    echo "reload('$SELF' --list)+first+transform-header('$SELF' --header)+change-list-label( $target )"
+}
+
+preview_object() {
+    local tab=$1 key=$2 kind=$3 a=$4 b=$5
+    case $tab:$kind in
+    docker:container) "$DOCKER" --preview "$key" ;;
+    docker:project) "$LOGS" --preview project "${key#project:}" ;;
+    git:file) "$GIT" --preview "$key" ;;
+    git:commit) "$GIT" --show "$key" ;;
+    ports:*) [[ $key != - ]] && "$PORTS" --preview "$key" "$kind" "$a" "$b" ;;
+    k8s:*) "$K8S" --preview "$kind" "$key" ;;
+    commands:*) "$COMMANDS" --preview "$key" ;;
+    esac
+}
+
+# fzf actions of a key on an object of the current tab (nothing if it does nothing on it)
+object_action() {
+    local key=$1 tab=$2 id=$3 kind=$4 a=$5 b=$6 root="" reload
+    reload="+reload('$SELF' --list)+transform-header('$SELF' --header)"
+    # the repository of the shell pane, only for the git actions
+    [[ $tab == git ]] && root=$(git -C "$(devdash_cwd)" rev-parse --show-toplevel 2>/dev/null)
+    case $tab:$kind:$key in
+    docker:container:enter) echo "execute-silent('$DOCKER' --shell-logs $(printf %q "$id"))" ;;
+    docker:container:l) echo "execute('$DOCKER' --logs $(printf %q "$id"))" ;;
+    docker:container:s) echo "execute(docker stats $(printf %q "$id"))" ;;
+    docker:container:i)
+        echo "execute(docker inspect $(printf %q "$id") | batcat --language json --style plain --color always --paging always)" ;;
+    docker:container:R) echo "execute('$DOCKER' --restart $(printf %q "$id"))$reload" ;;
+    docker:container:x) echo "execute('$DOCKER' --toggle $(printf %q "$id"))$reload" ;;
+    docker:project:enter) echo "execute-silent('$DOCKER' --fold $(printf %q "$id"))$reload" ;;
+    docker:project:l) echo "execute('$LOGS' --follow project $(printf %q "${id#project:}"))" ;;
+    docker:project:f) echo "execute-silent('$LOGS' --level next)+refresh-preview" ;;
+    git:file:enter) echo "execute-silent('$DEVDASH_BIN/devdash-viewer' --edit $(printf %q "$root/$id"))" ;;
+    git:commit:enter) echo "execute('$GIT' --show $(printf %q "$id") | less --RAW-CONTROL-CHARS)" ;;
+    git:file:a) echo "execute-silent(git -C $(printf %q "$root") add -- $(printf %q "$id"))$reload" ;;
+    git:file:u) echo "execute-silent(git -C $(printf %q "$root") restore --staged -- $(printf %q "$id"))$reload" ;;
+    git:file:o) echo "execute-silent(code --reuse-window $(printf %q "$root/$id"))" ;;
+    git:file:y) echo "execute-silent(printf %s $(printf %q "$root/$id") | xclip -selection clipboard)" ;;
+    git:commit:y) echo "execute-silent(printf %s $(printf %q "$id") | xclip -selection clipboard)" ;;
+    ports:*:enter) [[ $id != - ]] && echo "execute-silent(xdg-open http://localhost:$id >/dev/null 2>&1 &)" ;;
+    ports:*:y) [[ $id != - ]] && echo "execute-silent(printf http://localhost:%s $id | xclip -selection clipboard)" ;;
+    ports:docker:l) echo "execute('$DOCKER' --logs $(printf %q "$b"))" ;;
+    ports:docker:e) echo "execute-silent('$DOCKER' --shell-logs $(printf %q "$b"))" ;;
+    ports:process:x) echo "execute('$PORTS' --kill $id $(printf %q "$a"))$reload" ;;
+    k8s:*:c) echo "execute('$K8S' --pick-config)$reload" ;;
+    k8s:*:n) echo "execute('$K8S' --pick-namespace)$reload" ;;
+    k8s:pod:enter) echo "execute-silent('$K8S' --shell-logs $(printf %q "$id"))" ;;
+    k8s:pod:l | k8s:deployment:l) echo "execute('$K8S' --logs $kind $(printf %q "$id"))" ;;
+    k8s:pod:i | k8s:deployment:i | k8s:service:i) echo "execute('$K8S' --describe $kind $(printf %q "$id"))" ;;
+    k8s:pod:R | k8s:deployment:R) echo "execute('$K8S' --restart $kind $(printf %q "$id"))$reload" ;;
+    commands:command:enter) echo "execute-silent('$COMMANDS' --run $(printf %q "$id"))" ;;
+    commands:*:e) echo "execute-silent('$DEVDASH_BIN/devdash-switch' --customize)" ;;
+    commands:command:y) echo "execute-silent(printf %s $(printf %q "${DEVDASH_CONF[commands.$id]-}") | xclip -selection clipboard)" ;;
+    esac
+    return 0
+}
+
+# tell the dashboard tmux whether the keys are free (main: 1 / 2 switch the side) or the filter takes them
+set_mode() {
+    [[ -n ${TMUX_PANE-} ]] && tmux set -p -t "$TMUX_PANE" @mode "$1" 2>/dev/null
+    return 0
+}
+
+# any bound key: typed in the filter while it's shown, an action in normal mode
+key_action() {
+    local key=$1
+    shift
+    if [[ ${FZF_INPUT_STATE-} != hidden ]]; then
+        case $key in
+        enter) object_action enter "$@" ;;
+        left) echo "backward-char" ;;
+        right) echo "forward-char" ;;
+        esc)
+            if [[ -n ${FZF_QUERY-} ]]; then
+                echo "clear-query"
+            else
+                # hiding the filter: the movement keys move again
+                set_mode main
+                echo "hide-input+rebind($MOVES)"
+            fi
+            ;;
+        *) echo "put($key)" ;;
+        esac
+        return
+    fi
+    case $key in
+    left) show_tab prev ;;
+    right) show_tab next ;;
+    \[) show_subtab prev ;;
+    \]) show_subtab next ;;
+    \?) echo "execute-silent('$DEVDASH_BIN/devdash-switch' --help)" ;;
+    /)
+        # showing the filter: the movement keys are typed (fzf's default) until it's hidden
+        set_mode filter
+        echo "show-input+unbind($MOVES)"
+        ;;
+    r) echo "reload('$SELF' --list)+transform-header('$SELF' --header)" ;;
+    esc) ;;
+    *) object_action "$key" "$@" ;;
+    esac
+}
+
+# whether the pane can be seen: in the active window of the dashboard (not in the stash), with someone attached
+visible() {
+    [[ -n ${TMUX_PANE-} ]] || return 0
+    local where
+    where=$(tmux display -p -t "$TMUX_PANE" '#{window_name}:#{window_active}:#{session_attached}' 2>/dev/null)
+    [[ $where == main:1:[1-9]* ]]
+}
+
+# every few seconds, while the pane can be seen: the list and the header again, sent to fzf only when they changed
+# (the cursor stays on its object: --track)
+refresh_loop() {
+    local port tab list header last_list="" last_header=""
+    while :; do
+        devdash_sleep "$REFRESH_SECONDS"
+        devdash_read port "$MONITOR_PORT"
+        [[ -n $port ]] && visible || continue
+        tab=$(current_tab)
+        list=$(list_objects)
+        header=$(header)
+        # the tab changed meanwhile: its own reload already shows it
+        [[ $(current_tab) == "$tab" ]] || continue
+        [[ $list == "$last_list" && $header == "$last_header" ]] && continue
+        printf '%s\n' "$list" | devdash_write "$LIST_FILE"
+        printf '%s' "$header" | devdash_write "$HEADER_FILE"
+        curl --silent --max-time 2 -X POST "http://127.0.0.1:$port" -H "x-api-key: $FZF_API_KEY" \
+            --data "reload(cat '$LIST_FILE')+transform-header(cat '$HEADER_FILE')" >/dev/null 2>&1 &&
+            last_list=$list last_header=$header
+    done
+}
+
+case ${1-} in
+--list) list_objects ;;
+--header) header ;;
+--tab) show_tab "${2-next}" ;;
+--preview) preview_object "${2-}" "${3-}" "${4-}" "${5-}" "${6-}" ;;
+--key) key_action "${2-}" "${3-}" "${4-}" "${5-}" "${6-}" "${7-}" ;;
+"")
+    [[ -t 0 && -t 1 ]] || {
+        echo "devdash-monitor: it must run in a terminal" >&2
+        exit 1
+    }
+
+    FZF_API_KEY=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    export FZF_API_KEY
+    printf '%s\n' "$FZF_API_KEY" | devdash_write "$MONITOR_KEY"
+    chmod 600 "$MONITOR_KEY"
+    rm -f "$MONITOR_PORT"
+
+    devdash_sleep 0
+    refresh_loop &
+    refresher=$!
+    trap 'kill "$refresher" 2>/dev/null; rm -f "$MONITOR_PORT" "$MONITOR_KEY" "$LIST_FILE" "$HEADER_FILE"' EXIT
+
+    # the movement keys are fzf actions (no process on each key); the rest go through --key
+    keys=(--bind "j:down,k:up,g:first,G:last,J:preview-down+preview-down+preview-down,K:preview-up+preview-up+preview-up")
+    for key in enter left right esc "${LETTERS[@]}"; do
+        [[ ,$MOVES, == *",$key,"* ]] && continue
+        keys+=(--bind "$key:transform('$SELF' --key '$key' {1} {2} {3} {4} {5})")
+    done
+
+    set_mode main
+    while :; do
+        fzf "${DEVDASH_FZF_STYLE[@]}" \
+            --listen-unsafe=127.0.0.1:0 \
+            --with-shell 'bash -c' \
+            --delimiter $'\t' --with-nth 6 --header-lines 1 --track --no-input \
+            --input-label ' filter ' --list-label " $(current_tab) " \
+            --preview "'$SELF' --preview {1} {2} {3} {4} {5}" \
+            --preview-window "down,$DETAILS,border-top,noinfo,follow" \
+            --bind "start:execute-silent(printf '%s\n' \"\$FZF_PORT\" > '$MONITOR_PORT')+reload('$SELF' --list)+transform-header('$SELF' --header)" \
+            --bind "tab:transform('$SELF' --tab next),shift-tab:transform('$SELF' --tab prev)" \
+            --bind "f5:reload('$SELF' --list)+transform-header('$SELF' --header)" \
+            "${keys[@]}"
+        set_mode main
+        devdash_sleep 0.3
+    done
+    ;;
+*)
+    echo "devdash-monitor: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac

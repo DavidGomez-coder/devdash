@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# devdash-tmux: starts the dashboard in tmux (its own server, tmux -L devdash) in a directory, or joins the one already
+# running (kept while hidden: [session] on_close = keep); tilix runs it (see devdash)
+#
+#   devdash-tmux [DIR]
+#
+#   ┌──── files  shell ────────────┬─── viewer ──────────────┬─── monitor  system ───┐
+#   │ tree of the files (fzf)      │ selected file (less -S) │ docker · git · ports  │
+#   └──────────────────────────────┴─────────────────────────┴───────────────────────┘
+#
+# The panes, their order and sizes come from devdash.conf (see devdash-config, panes.sh and devdash-switch); a new
+# dashboard opens as the last one was left ([session] restore)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+TMUX_CONF="$DEVDASH_STATE/tmux.conf"
+# the tmux server gets them in its environment, and gives them to the panes
+export DEVDASH_BIN DEVDASH_CONFIG
+unset TMUX TMUX_PANE
+tmux_() { tmux -L "$DEVDASH_SOCKET" -f "$TMUX_CONF" "$@"; }
+
+if ! tmux_ has-session -t devdash 2>/dev/null; then
+    dir=${1:-$PWD}
+    [[ -d $dir ]] || dir=$HOME
+    rm -f "$DEVDASH_PORT" "$DEVDASH_KEY"
+    printf '%s\n' "$dir" | devdash_write "$DEVDASH_CWD"
+    # the file selected last time, if it's still there
+    devdash_read selected "$DEVDASH_SELECTED"
+    [[ -e $selected ]] || rm -f "$DEVDASH_SELECTED"
+    "$DEVDASH_BIN/devdash-config" --tmux | devdash_write "$TMUX_CONF"
+    read -r rows cols < <(stty size 2>/dev/null || echo "50 200")
+
+    # main starts with the tree; the rest wait in the stash until devdash-switch places them
+    tree=$(tmux_ new-session -d -P -F '#{pane_id}' -s devdash -n main -x "$cols" -y "$rows" -c "$dir" \
+        "$(devdash_pane_command tree)")
+    devdash_pane_options "$tree" tree
+    while read -r name; do
+        [[ $name == tree ]] || devdash_pane_create "$name" "$dir" >/dev/null
+    done < <(devdash_pane_names)
+    "$DEVDASH_BIN/devdash-switch" --restore
+fi
+
+# on_close = end: closing the window ends the dashboard (set once attached: before, it would end it while it's built)
+exec tmux -L "$DEVDASH_SOCKET" attach -t devdash \; set -g destroy-unattached "$("$DEVDASH_BIN/devdash-config" --on-close)"

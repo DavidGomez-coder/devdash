@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# devdash viewer pane: shows the entry selected in the files tree, with vertical and horizontal scroll; files are
+# edited here too
+#
+#   devdash-viewer              run the pane
+#   devdash-viewer --edit PATH  edit a file in the viewer (from the tree, the monitor...): it's selected, the viewer
+#                               opens it in the editor and gets the focus; when the editor ends, it shows it again
+#
+# The entry (rendered by devdash-preview) is shown with less: mouse wheel or up / down scroll it, left / right move it
+# sideways (long lines aren't wrapped), / searches, and its 3 header lines stay fixed. When another entry is selected
+# in the tree, less is closed and the new one is shown. The title line of the pane shows the entry (▸) or the file
+# being edited (✎)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+PREVIEW="$DEVDASH_BIN/devdash-preview"
+RENDERED="$DEVDASH_STATE/viewer.ansi"
+LESS_PID="$DEVDASH_STATE/viewer-less.pid"
+EDIT_REQUEST="$DEVDASH_STATE/viewer-edit"
+
+# ask the viewer to edit a file: select it, leave a request, close less (the viewer then runs the editor) and focus it
+if [[ ${1-} == --edit ]]; then
+    [[ -f ${2-} ]] || exit 0
+    # without the viewer ([layout] viewer = no): the editor in a window of its own
+    if ! devdash_conf_on layout.viewer && [[ -n ${TMUX-} ]]; then
+        tmux new-window -n "✎ ${2##*/}" -c "${2%/*}" "${VISUAL:-${EDITOR:-nano}} $(printf %q "$2")"
+        exit 0
+    fi
+    printf '%s\n' "$2" | devdash_write "$EDIT_REQUEST"
+    printf '%s\n' "$2" | devdash_write "$DEVDASH_SELECTED"
+    devdash_read pid "$LESS_PID"
+    [[ -n $pid ]] && kill -INT "$pid" 2>/dev/null
+    "$DEVDASH_BIN/devdash-switch" viewer
+    exit 0
+fi
+
+# ctrl-c only closes less, not the pane (a handler, not ignored, so less gets the default one)
+trap ':' INT
+trap 'rm -f "$RENDERED" "$LESS_PID" "$EDIT_REQUEST"' EXIT
+
+# title of the pane (its line on top): what it shows
+set_title() {
+    [[ -n ${TMUX_PANE-} ]] && tmux set -p -t "$TMUX_PANE" @label "$1" 2>/dev/null
+    return 0
+}
+
+# tell the dashboard tmux what the pane does: view (left at the left edge goes back to the tree; @hscroll counts the
+# sideways scroll) or edit (the arrows are the editor's)
+set_mode() {
+    [[ -n ${TMUX_PANE-} ]] && tmux set -p -t "$TMUX_PANE" @mode "$1" \; set -p -t "$TMUX_PANE" @hscroll 0 2>/dev/null
+    return 0
+}
+
+welcome() {
+    printf '\n\n   %s%sviewer%s\n\n' "$c_bold" "$c_green" "$c_reset"
+    printf '   %sselect a file in the tree to see it here; e edits it here%s\n\n' "$c_fg" "$c_reset"
+    printf '   %s↑ ↓ / wheel  %sscroll        %s← →  %sscroll sideways\n' "$c_lime" "$c_muted" "$c_lime" "$c_muted"
+    printf '   %s/ n N        %ssearch        %sg G  %sstart / end%s\n' "$c_lime" "$c_muted" "$c_lime" "$c_muted" "$c_reset"
+}
+
+editor=${VISUAL:-${EDITOR:-nano}}
+# the fd of devdash_sleep, opened once here for every watcher
+devdash_sleep 0
+
+while :; do
+    # a file to edit: the editor takes the pane until it ends
+    if [[ -s $EDIT_REQUEST ]]; then
+        devdash_read file "$EDIT_REQUEST"
+        rm -f "$EDIT_REQUEST"
+        set_title "✎ $(devdash_pretty_path "$file")"
+        set_mode edit
+        clear
+        $editor "$file"
+    fi
+    set_mode view
+
+    devdash_read selected "$DEVDASH_SELECTED"
+    read -r rows cols < <(stty size </dev/tty 2>/dev/null || echo "40 100")
+    if [[ -e $selected ]]; then
+        set_title "▸ $(devdash_pretty_path "$selected")"
+        # one column less, so the full width lines (title, separator) aren't taken as cut by less
+        FZF_PREVIEW_COLUMNS=$((cols - 1)) FZF_PREVIEW_LINES=$rows "$PREVIEW" "$selected" >"$RENDERED" 2>/dev/null
+        header=3
+    else
+        set_title "viewer"
+        welcome >"$RENDERED"
+        header=0
+    fi
+
+    # close less as soon as another entry is selected (checked with builtins: no process every few milliseconds)
+    (
+        current=$selected
+        while [[ $current == "$selected" ]]; do
+            devdash_sleep 0.15
+            devdash_read current "$DEVDASH_SELECTED"
+        done
+        devdash_read pid "$LESS_PID"
+        [[ -n $pid ]] && kill -INT "$pid" 2>/dev/null
+    ) &
+    watcher=$!
+
+    (
+        echo "$BASHPID" >"$LESS_PID"
+        exec less --RAW-CONTROL-CHARS --chop-long-lines --quit-on-intr --mouse --wheel-lines=3 --shift=8 --tilde \
+            --header="$header" --prompt=' ↑↓ scroll · ←→ sideways · / search · q reload' "$RENDERED"
+    )
+
+    kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+done

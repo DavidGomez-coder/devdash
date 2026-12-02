@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# devdash-shellwin: opens a shell in a new dashboard window, below the live logs of the same container or pod
+#
+#   devdash-shellwin NAME LOGS_COMMAND SHELL_COMMAND
+#
+#   ┌─ logs · NAME ─────────────────────────────┐
+#   │ LOGS_COMMAND (last lines, followed)        │  35%
+#   ├─ shell · NAME ────────────────────────────┤
+#   │ SHELL_COMMAND                              │  65%
+#   └────────────────────────────────────────────┘
+#
+# Leaving the shell (exit, ctrl-d) closes the window and goes back to the dashboard. Outside of the dashboard tmux,
+# the shell is just run here
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+name=$1 logs=$2 shell=$3
+# a theme color as the escape printf of sh understands
+color() {
+    local hex=${DEVDASH_COLOR[$1]#\#}
+    printf '\\033[38;2;%d;%d;%dm' $((16#${hex:0:2})) $((16#${hex:2:2})) $((16#${hex:4:2}))
+}
+
+if [[ -z ${TMUX-} ]]; then
+    exec bash -c "$shell"
+fi
+
+# the shell closes its window when it ends (the logs with it)
+shell_pane=$(tmux new-window -P -F '#{pane_id}' -n "$name" \
+    "printf '$(color muted) shell in %s · exit or ctrl-d to go back\\033[0m\\n\\n' '$name'; $shell; tmux kill-window")
+logs_pane=$(tmux split-window -v -b -d -P -F '#{pane_id}' -l 35% -t "$shell_pane" \
+    "$logs; printf '\\n$(color dim) (logs ended)\\033[0m\\n'; sleep infinity")
+
+for pane in "$shell_pane" "$logs_pane"; do
+    tmux set -p -t "$pane" @slot none \; set -p -t "$pane" @before "" \; set -p -t "$pane" @after ""
+done
+tmux set -p -t "$shell_pane" @name container-shell \; set -p -t "$shell_pane" @label "shell · $name" \; \
+    set -p -t "$shell_pane" @hint "$(devdash_tmux_hint - "shell in $name" "exit ctrl-d" "close this window" alt-w dashboard)"
+tmux set -p -t "$logs_pane" @name container-logs \; set -p -t "$logs_pane" @label "logs · $name" \; \
+    set -p -t "$logs_pane" @hint "$(devdash_tmux_hint - "live logs of $name" alt-w dashboard)"
+tmux select-pane -t "$shell_pane"

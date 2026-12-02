@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# devdash docker: the containers grouped by compose project, their details and logs, and actions on them (the docker
+# tab of the monitor)
+#
+#   devdash-docker --list              print the containers grouped by project ("<id>\t<kind>\t<colored row>")
+#   devdash-docker --fold project:NAME fold or unfold a project of the list
+#   devdash-docker --preview ID        print the details and last logs of a container
+#   devdash-docker --shell-logs ID     open a shell in it in a new dashboard window, below its live logs
+#   devdash-docker --logs ID           follow the logs of a container (in less: ctrl-c stops following, q leaves)
+#   devdash-docker --restart ID        restart a container, after confirming it
+#   devdash-docker --toggle ID         stop a running container or start a stopped one, after confirming it
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+LOG_LINES=40
+FOLDED="$DEVDASH_SAVED/docker-folded" # compose projects folded in the list
+# a shell in a container: bash, or sh if it has no bash
+CONTAINER_SHELL="sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'"
+
+container_name() {
+    docker inspect --format '{{.Name}}' "$1" 2>/dev/null | sed 's|^/||'
+}
+
+# ask for confirmation in the terminal (y to accept)
+confirm() {
+    local answer
+    printf '\n %s%s%s [y/N] ' "$c_amber" "$1" "$c_reset"
+    read -r -n 1 answer
+    printf '\n'
+    [[ $answer == [yY] ]]
+}
+
+pause() {
+    printf '\n %spress any key to go back%s' "$c_dim" "$c_reset"
+    read -r -s -n 1
+}
+
+# containers grouped by compose project ("<id>\t<project|container>\t<colored row>", after a header line): each
+# project with its running/total and its containers below (unless it's folded), projects with problems first
+list_containers() {
+    printf '%s\t%s\t  %s%-34s %-22s %s%s\n' "-" "-" "$c_dim" "PROJECT / SERVICE" "STATE" "PORTS" "$c_reset"
+    devdash_docker_ps || return 0
+    [[ -n $DEVDASH_OUT ]] || return 0
+    printf '%s\n' "$DEVDASH_OUT" |
+        awk -F '\t' -v green="$c_green" -v amber="$c_amber" -v red="$c_red" -v dim="$c_dim" -v fg="$c_fg" \
+            -v bright="$c_bright" -v bold="$c_bold" -v muted="$c_muted" -v cyan="$c_cyan" -v reset="$c_reset" \
+            -v folded_file="$FOLDED" '
+        # "Up 4 hours (healthy)" -> "up 4h (healthy)", "Exited (137) 3 seconds ago" -> "exited 137 - 3s"
+        function short_status(state, status,    text, code, age) {
+            age = status
+            sub(/^(Up|Exited \([0-9]+\)|Restarting \([0-9]+\)|Created|Paused|Dead|Removal In Progress) ?/, "", age)
+            sub(/ \((healthy|unhealthy|health: starting)\)$/, "", age)
+            sub(/ ago$/, "", age)
+            sub(/^About an? /, "~1 ", age); sub(/^Less than a second/, "<1 second", age)
+            gsub(/ seconds?/, "s", age); gsub(/ minutes?/, "m", age); gsub(/ hours?/, "h", age)
+            gsub(/ days?/, "d", age); gsub(/ weeks?/, "w", age); gsub(/ months?/, "mo", age)
+            if (state == "running") {
+                text = "up " age
+                if (status ~ /\(healthy\)/) text = text " ✓"
+                else if (status ~ /unhealthy/) text = text " ✗ unhealthy"
+                else if (status ~ /starting/) text = text " … starting"
+            } else if (match(status, /\([0-9]+\)/)) {
+                code = substr(status, RSTART + 1, RLENGTH - 2)
+                text = (state == "restarting" ? "restarting" : "exited " code) " · " age
+            } else text = state
+            return text
+        }
+        BEGIN {
+            while ((getline line < folded_file) > 0) folded[line] = 1
+            color[1] = red; color[2] = amber; color[3] = green; color[4] = dim
+        }
+        {
+            id = $1; name = $2; state = $3; status = $4; project = ($5 == "") ? "standalone" : $5; ports = $7
+            # order: 1 problems, 2 starting, 3 running, 4 stopped
+            if (state == "restarting" || status ~ /unhealthy/ || status ~ /Exited \([1-9]/) order = 1
+            else if (status ~ /starting/) order = 2
+            else if (state == "running") order = 3
+            else order = 4
+
+            total[project]++
+            if (order == 3) up[project]++
+            if (!(project in worst) || order < worst[project]) worst[project] = order
+            if (order == 1) problems[project]++
+
+            service = name
+            if (index(service, project "-") == 1) service = substr(service, length(project) + 2)
+            if (length(service) > 30) service = substr(service, 1, 28) ".."
+
+            # published host ports, without repeating them (ipv4 and ipv6)
+            published = ""; delete seen
+            while (match(ports, /:[0-9]+->/)) {
+                port = substr(ports, RSTART + 1, RLENGTH - 3)
+                if (!(port in seen)) { published = published (published == "" ? "" : ",") port; seen[port] = 1 }
+                ports = substr(ports, RSTART + RLENGTH)
+            }
+
+            name_color = (order == 4) ? dim : fg
+            # sort key: project (by worst state, then name), container (by state, then name)
+            rows[++count] = sprintf("%s\t1\t%d\t%s\t%s\tcontainer\t%s● %s%-30s %s%-22s %s%s%s", project, order, \
+                name, id, color[order], name_color, service, color[order], short_status(state, status), cyan, \
+                published, reset)
+        }
+        END {
+            for (i = 1; i <= count; i++) {
+                split(rows[i], part, "\t")
+                if (!(part[1] in folded)) print worst[part[1]] "\t" rows[i]
+            }
+            for (p in total) {
+                is_folded = (p in folded)
+                text = sprintf("%d/%d running", up[p] + 0, total[p])
+                if (problems[p]) text = text "  " red "✗ " problems[p] " with problems"
+                printf "%d\t%s\t0\t0\t\tproject:%s\tproject\t%s%s %s%s%-32s%s %s%s%s\n", worst[p], p, p, \
+                    color[worst[p]], (is_folded ? "▸" : "▾"), bold bright, "", p, reset, muted, text, reset
+            }
+        }' | sort -t $'\t' -k1,1n -k2,2 -k3,3n -k4,4n -k5,5 | cut -f2,6- |
+        # tree branches: |-- for every container of a project but the last one, `-- for it
+        awk -F '\t' -v line="$c_dim" -v reset="$c_reset" '
+            function flush() { if (pending != "") { sub(/@@/, line "└─ " reset, pending); print pending; pending = "" } }
+            {
+                if ($3 == "project") { flush(); print $2 "\t" $3 "\t" $4; next }
+                if (pending != "") { sub(/@@/, line "├─ " reset, pending); print pending }
+                pending = $2 "\t" $3 "\t  @@" $4
+            }
+            END { flush() }'
+}
+
+# fold or unfold a project of the list
+fold_project() {
+    local project=${1#project:} line found="" kept=()
+    if [[ -r $FOLDED ]]; then
+        while IFS= read -r line; do
+            if [[ $line == "$project" ]]; then found=1; elif [[ -n $line ]]; then kept+=("$line"); fi
+        done <"$FOLDED"
+    fi
+    [[ -n $found ]] || kept+=("$project")
+    if ((${#kept[@]})); then
+        printf '%s\n' "${kept[@]}" | devdash_write "$FOLDED"
+    else
+        : | devdash_write "$FOLDED"
+    fi
+}
+
+preview_container() {
+    local id=$1 details
+    details=$(docker inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.State.StartedAt}}|{{.RestartCount}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{range $port, $bindings := .NetworkSettings.Ports}}{{if $bindings}}{{(index $bindings 0).HostPort}}->{{end}}{{$port}} {{end}}' \
+        "$id" 2>/dev/null) || {
+        printf '%scontainer %s not found%s\n' "$c_red" "$id" "$c_reset"
+        return
+    }
+
+    local name image state health started restarts service project ports
+    IFS='|' read -r name image state health started restarts service project ports <<<"$details"
+    name=${name#/}
+
+    local state_color=$c_green
+    [[ $state != running ]] && state_color=$c_dim
+    [[ $health == unhealthy || $state == restarting ]] && state_color=$c_red
+    [[ $health == starting ]] && state_color=$c_amber
+
+    printf '%s%s %s▌%s%s%s  %s%s%s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$name" "$c_reset$c_bar_bg" \
+        "$c_muted" "$image" "$c_reset"
+    printf ' %sstate%s    %s%s%s%s\n' "$c_dim" "$c_reset" "$state_color" "$state" "${health:+ · $health}" "$c_reset"
+    printf ' %sstarted%s  %s%s%s · %s restarts\n' "$c_dim" "$c_reset" "$c_fg" "${started%%.*}" "$c_muted" "$restarts"
+    # always 6 header lines (fixed by fzf while the logs scroll)
+    printf ' %scompose%s  %s%s%s%s\n' "$c_dim" "$c_reset" "$c_fg" "${service:--}" "$c_muted" "${project:+ · $project}"
+    ports=${ports% }
+    printf ' %sports%s    %s%s%s\n' "$c_dim" "$c_reset" "$c_cyan" "${ports:--}" "$c_reset"
+    devdash_rule
+
+    # last logs, with errors and warnings highlighted
+    docker logs --tail "$LOG_LINES" "$id" 2>&1 |
+        sed -E "s/^(.*(ERROR|Error|error|CRITICAL|FATAL|Traceback|Exception).*)$/${c_red}\1${c_reset}/;
+                s/^(.*(WARNING|WARN|Warning).*)$/${c_amber}\1${c_reset}/"
+}
+
+# a shell in the container in its own dashboard window, below its live logs (devdash-shellwin)
+shell_with_logs() {
+    local id=$1 name
+    name=$(container_name "$id") || return 0
+    "$DEVDASH_BIN/devdash-shellwin" "$name" "docker logs --follow --tail 50 $id" "docker exec -it $id $CONTAINER_SHELL"
+}
+
+follow_logs() {
+    docker logs --follow --tail 1000 "$1" 2>&1 | less --RAW-CONTROL-CHARS --chop-long-lines +F \
+        --prompt=" $(container_name "$1") logs · ctrl-c stop following · F follow · / search · q back"
+}
+
+restart_container() {
+    local name
+    name=$(container_name "$1")
+    confirm "restart $name?" || return 0
+    printf ' restarting %s…\n' "$name"
+    docker restart "$1" >/dev/null || pause
+}
+
+toggle_container() {
+    local name state
+    name=$(container_name "$1")
+    state=$(docker inspect --format '{{.State.Status}}' "$1" 2>/dev/null)
+    if [[ $state == running || $state == restarting ]]; then
+        confirm "stop $name?" || return 0
+        printf ' stopping %s…\n' "$name"
+        docker stop "$1" >/dev/null || pause
+    else
+        confirm "start $name?" || return 0
+        printf ' starting %s…\n' "$name"
+        docker start "$1" >/dev/null || pause
+    fi
+}
+
+case ${1-} in
+--list) list_containers ;;
+--fold) fold_project "${2-}" ;;
+--preview) preview_container "${2-}" ;;
+--shell-logs) shell_with_logs "${2-}" ;;
+--logs) follow_logs "${2-}" ;;
+--restart) restart_container "${2-}" ;;
+--toggle) toggle_container "${2-}" ;;
+*)
+    echo "devdash-docker: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac

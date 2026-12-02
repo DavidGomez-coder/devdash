@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# devdash-config: the configuration of the dashboard (~/.config/devdash/devdash.conf) and what's made from it
+#
+#   devdash-config --init                create devdash.conf (a copy of the defaults, with their comments) if it's missing
+#   devdash-config --get SECTION.KEY     print a setting (with its default)
+#   devdash-config --set SECTION.KEY VALUE   change a setting in devdash.conf
+#   devdash-config --unset SECTION.KEY   remove it from devdash.conf (it takes its default again)
+#   devdash-config --check               print the problems of the configuration (keys used twice, unknown values...)
+#   devdash-config --tmux                print the tmux configuration of the dashboard
+#   devdash-config --apply               show the configuration in the open dashboard: keys, colors, panes, layout,
+#                                        btop and the tilix profile
+#
+# The tmux configuration, the btop theme and the tilix colors are made from it: they're not edited by hand any more
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/config.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+USER_CONF="$DEVDASH_CONFIG/devdash.conf"
+TMUX_CONF="$DEVDASH_STATE/tmux.conf"
+BTOP_THEME="$DEVDASH_CONFIG/xdg/btop/themes/devdash-dark.theme"
+
+# what each key of [keys] and [prefix-keys] does
+declare -A ACTIONS=(
+    [pane_left]="select-pane -L"
+    [pane_right]="select-pane -R"
+    [switch_side]="run-shell '$DEVDASH_BIN/devdash-switch --toggle'"
+    [next_window]="run-shell '$DEVDASH_BIN/devdash-switch --next-window'"
+    [zoom]="resize-pane -Z"
+    [help]="run-shell '$DEVDASH_BIN/devdash-switch --help'"
+    [customize]="run-shell '$DEVDASH_BIN/devdash-switch --customize'"
+    [files]="run-shell '$DEVDASH_BIN/devdash-switch files'"
+    [tree]="run-shell '$DEVDASH_BIN/devdash-switch tree'"
+    [viewer]="run-shell '$DEVDASH_BIN/devdash-switch viewer'"
+    [shell]="run-shell '$DEVDASH_BIN/devdash-switch shell'"
+    [monitor]="run-shell '$DEVDASH_BIN/devdash-switch monitor'"
+    [system]="run-shell '$DEVDASH_BIN/devdash-switch system'"
+    [docker]="run-shell '$DEVDASH_BIN/devdash-switch --tab docker'"
+    [git]="run-shell '$DEVDASH_BIN/devdash-switch --tab git'"
+    [ports]="run-shell '$DEVDASH_BIN/devdash-switch --tab ports'"
+    [k8s]="run-shell '$DEVDASH_BIN/devdash-switch --tab k8s'"
+    [commands]="run-shell '$DEVDASH_BIN/devdash-switch --tab commands'"
+)
+
+# a valid tmux key name (no quotes: they'd break the generated configuration)
+valid_key() {
+    [[ $1 =~ ^([CMS]-)*([^[:space:][:cntrl:]\'\"\\]|F([1-9]|1[0-2])|Space|Tab|BTab|Enter|Escape|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|IC|DC)$ ]]
+}
+
+# "<table>\t<key>\t<action name>\t<tmux command>" of every key of the configuration (prefix table: after the prefix)
+key_bindings() {
+    local entry section table action key keys command
+    for entry in "${!DEVDASH_CONF[@]}"; do
+        section=${entry%%.*} action=${entry#*.}
+        case $section in
+        keys) table=root ;;
+        prefix-keys) table=prefix ;;
+        command-keys) table=prefix ;;
+        *) continue ;;
+        esac
+        [[ $section == prefix-keys && $action == prefix ]] && continue
+        if [[ $section == command-keys ]]; then
+            [[ -n ${DEVDASH_CONF[commands.$action]-} ]] || continue
+            command="run-shell '$DEVDASH_BIN/devdash-commands --run $action'"
+        else
+            command=${ACTIONS[$action]-}
+            [[ -n $command ]] || continue
+        fi
+        read -r -a keys <<<"${DEVDASH_CONF[$entry]}"
+        for key in "${keys[@]}"; do
+            printf '%s\t%s\t%s\t%s\n' "$table" "$key" "$section.$action" "$command"
+        done
+    done | sort
+}
+
+check() {
+    local problems=0 table key name command value
+    declare -A used=()
+    while IFS=$'\t' read -r table key name command; do
+        if ! valid_key "$key"; then
+            printf '%s: "%s" is not a tmux key\n' "$name" "$key"
+            ((problems += 1))
+        elif [[ -n ${used[$table.$key]-} ]]; then
+            printf '%s: the key %s is used by %s too\n' "$name" "$key" "${used[$table.$key]}"
+            ((problems += 1))
+        fi
+        used[$table.$key]=$name
+    done < <(key_bindings)
+    valid_key "${DEVDASH_CONF[prefix-keys.prefix]-}" || {
+        printf 'prefix-keys.prefix: "%s" is not a tmux key\n' "${DEVDASH_CONF[prefix-keys.prefix]-}"
+        ((problems += 1))
+    }
+    devdash_theme_file "${DEVDASH_CONF[theme.preset]-}" >/dev/null || {
+        printf 'theme.preset: there is no theme "%s" (themes: %s)\n' "${DEVDASH_CONF[theme.preset]-}" "$(devdash_theme_names | tr '\n' ' ')"
+        ((problems += 1))
+    }
+    for name in theme.bg theme.surface theme.selection theme.line theme.faint theme.fg theme.bright theme.muted theme.dim \
+        theme.accent theme.accent2 theme.accent_dim theme.info theme.warn theme.error theme.blue theme.magenta; do
+        value=${DEVDASH_CONF[$name]-}
+        [[ -z $value ]] || devdash_is_color "$value" || {
+            printf '%s: "%s" is not a color (#rrggbb)\n' "$name" "$value"
+            ((problems += 1))
+        }
+    done
+    for name in layout.sides; do
+        [[ ${DEVDASH_CONF[$name]-} == @("files monitor"|"monitor files") ]] || {
+            printf '%s: use "files monitor" or "monitor files"\n' "$name"
+            ((problems += 1))
+        }
+    done
+    for value in ${DEVDASH_CONF[monitor.tabs]-}; do
+        [[ $value == @(docker|git|ports|k8s|commands) ]] || {
+            printf 'monitor.tabs: unknown tab "%s" (docker git ports k8s commands)\n' "$value"
+            ((problems += 1))
+        }
+    done
+    for name in "${!DEVDASH_CONF[@]}"; do
+        [[ $name == commands.* ]] || continue
+        [[ ${name#commands.} =~ ^[A-Za-z0-9_-]+$ ]] || {
+            printf '%s: a command name only has letters, digits, - and _\n' "$name"
+            ((problems += 1))
+        }
+    done
+    return $((problems > 0))
+}
+
+# the line of keys on the right of the hints line
+global_hints() {
+    local label=() action key
+    for action in pane_left:pane_right switch_side next_window zoom help customize; do
+        key=""
+        for part in ${action//:/ }; do
+            read -r first _ <<<"${DEVDASH_CONF[keys.$part]-}"
+            [[ -n $first ]] && key+="${key:+ }$(devdash_key_label "$first")"
+        done
+        [[ -n $key ]] || continue
+        case $action in
+        pane_left:pane_right) label+=("$key" panes) ;;
+        switch_side) label+=("$key" side) ;;
+        next_window) label+=("$key" window) ;;
+        zoom) label+=("$key" zoom) ;;
+        help) label+=("$key" help) ;;
+        customize) label+=("$key" customize) ;;
+        esac
+    done
+    set -- "${label[@]}"
+    local line=""
+    while (($# >= 2)); do
+        line+="#[fg=${DEVDASH_COLOR[accent]}]$1#[fg=${DEVDASH_COLOR[dim]}] $2  "
+        shift 2
+    done
+    printf '%s' "$line"
+}
+
+# the tmux configuration of the dashboard (its own server: tmux -L devdash, only this configuration)
+tmux_conf() {
+    local -A c
+    local name table key action command prefix
+    for name in "${!DEVDASH_COLOR[@]}"; do c[$name]=${DEVDASH_COLOR[$name]}; done
+    prefix=${DEVDASH_CONF[prefix-keys.prefix]:-C-Space}
+    cat <<EOF
+# devdash: tmux of the dashboard, made by devdash-config from devdash.conf (not to edit: change devdash.conf)
+
+set -g default-terminal "tmux-256color"
+set -as terminal-features ",xterm-256color:RGB,xterm*:RGB"
+set -g escape-time 10
+set -g focus-events on
+set -g mouse on
+set -g history-limit 20000
+set -g set-titles on
+set -g set-titles-string "devdash"
+
+# top bar: devdash-bar on the left and right, the windows in the middle; below it, the keys of the active pane and the
+# global ones
+set -g status 2
+set -g status-position top
+set -g status-interval ${DEVDASH_CONF[bar.interval]:-5}
+set -g status-justify centre
+set -g status-style "bg=${c[surface]},fg=${c[muted]}"
+set -g status-left-length 80
+set -g status-right-length 140
+set -g status-left "#('$DEVDASH_BIN/devdash-bar' --left)"
+set -g status-right "#('$DEVDASH_BIN/devdash-bar' --right)"
+set -g window-status-format "#{?#{==:#{window_name},stash},,#[fg=${c[muted]}] #{?#{==:#{window_name},main},dashboard,⌁ #W} }"
+set -g window-status-current-format "#{?#{==:#{window_name},stash},,#[fg=${c[bg]}#,bg=${c[accent]}#,bold] #{?#{==:#{window_name},main},dashboard,⌁ #W} }"
+set -g window-status-separator ""
+set -g status-format[1] "#[align=left,bg=${c[bg]},fg=${c[muted]}] #{@hint}#[align=right]$(global_hints)"
+set -g message-style "bg=${c[selection]},fg=${c[bright]}"
+set -g mode-style "bg=${c[selection]},fg=${c[bright]}"
+set -g popup-style "bg=${c[bg]}"
+set -g popup-border-style "fg=${c[accent]}"
+
+# a thin line on top of each pane with its tabs (the shown one highlighted): the accent for the active pane
+set -g pane-border-status top
+set -g pane-border-lines single
+set -g pane-border-style "fg=${c[line]},bg=${c[bg]}"
+set -g pane-active-border-style "fg=${c[accent]},bg=${c[bg]}"
+set -g pane-border-format "\\
+#{?pane_active,#[fg=${c[dim]}#,bg=${c[bg]}#,nobold],#[fg=${c[faint]}#,bg=${c[bg]}#,nobold]}#{?#{@before}, #{@before} ,}\\
+#{?pane_active,#[fg=${c[bg]}#,bg=${c[accent]}#,bold],#[fg=${c[fg]}#,bg=${c[line]}#,bold]} #{@label} \\
+#{?pane_active,#[fg=${c[dim]}#,bg=${c[bg]}#,nobold],#[fg=${c[faint]}#,bg=${c[bg]}#,nobold]}#{?#{@after}, #{@after} ,}#[default]"
+set -g window-style "bg=${c[bg]}"
+set -g window-active-style "bg=${c[bg]}"
+
+# keys ([keys] and [prefix-keys] of devdash.conf)
+set -g prefix $prefix
+set -g prefix2 C-b
+bind '$prefix' send-prefix
+EOF
+    while IFS=$'\t' read -r table key action command; do
+        valid_key "$key" || continue
+        if [[ $table == root ]]; then
+            printf "bind -n '%s' %s  # %s\n" "$key" "$command" "$action"
+        else
+            printf "bind '%s' %s  # %s\n" "$key" "$command" "$action"
+        fi
+    done < <(key_bindings)
+    cat <<EOF
+
+# 1 / 2 on the monitor side: from btop (1) to the monitor, from the monitor (2, while its filter is hidden:
+# devdash-monitor sets @mode) to btop; anywhere else they're typed
+bind -n 1 if -F "#{&&:#{==:#{@slot},right},#{==:#{pane_current_command},btop}}" \\
+    "run-shell '$DEVDASH_BIN/devdash-switch monitor'" "send-keys 1"
+bind -n 2 if -F "#{&&:#{==:#{@name},monitor},#{==:#{@mode},main}}" \\
+    "run-shell '$DEVDASH_BIN/devdash-switch system'" "send-keys 2"
+# viewer: left / right scroll sideways (less); left at the left edge goes back to the tree. @hscroll counts the
+# sideways scroll (devdash-viewer resets it for every file); while a file is edited there (@mode edit) the arrows are
+# the editor's
+bind -n Right if -F "#{&&:#{==:#{@name},viewer},#{==:#{@mode},view}}" {
+    set -pF @hscroll "#{e|+:#{?#{@hscroll},#{@hscroll},0},1}"
+    send-keys Right
+} {
+    send-keys Right
+}
+bind -n Left if -F "#{&&:#{==:#{@name},viewer},#{==:#{@mode},view}}" {
+    if -F "#{e|>:#{?#{@hscroll},#{@hscroll},0},0}" {
+        set -pF @hscroll "#{e|-:#{@hscroll},1}"
+        send-keys Left
+    } {
+        run-shell "'$DEVDASH_BIN/devdash-switch' tree"
+    }
+} {
+    send-keys Left
+}
+bind -n DoubleClick1Border select-pane -t = \\; run-shell "'$DEVDASH_BIN/devdash-switch' --toggle"
+
+# sizes kept whatever the size of the window; what's shown is saved when the window closes
+set-hook -g client-attached "run-shell \"'$DEVDASH_BIN/devdash-switch' --layout\""
+set-hook -g window-resized "run-shell \"'$DEVDASH_BIN/devdash-switch' --layout\""
+set-hook -g client-detached "run-shell \"'$DEVDASH_BIN/devdash-switch' --save\""
+# destroy-unattached ([session] on_close) is set once a client is attached (devdash-tmux): set here, it would end the
+# session while it's being built
+EOF
+}
+
+# btop theme from the palette
+btop_theme() {
+    local -A c
+    local name
+    for name in "${!DEVDASH_COLOR[@]}"; do c[$name]=${DEVDASH_COLOR[$name]}; done
+    mix() { devdash_mix "$1" "$2" "$3"; }
+    cat <<EOF
+# devdash theme, made by devdash-config from the theme of devdash.conf (not to edit)
+theme[main_bg]=""
+theme[main_fg]="${c[fg]}"
+theme[title]="${c[accent2]}"
+theme[hi_fg]="${c[accent]}"
+theme[selected_bg]="${c[selection]}"
+theme[selected_fg]="${c[bright]}"
+theme[inactive_fg]="${c[dim]}"
+theme[graph_text]="${c[muted]}"
+theme[meter_bg]="$(mix "${c[accent]}" "${c[bg]}" 8)"
+theme[proc_misc]="${c[info]}"
+theme[cpu_box]="${c[accent_dim]}"
+theme[mem_box]="${c[accent_dim]}"
+theme[net_box]="${c[accent_dim]}"
+theme[proc_box]="${c[accent_dim]}"
+theme[div_line]="$(mix "${c[accent]}" "${c[bg]}" 8)"
+EOF
+    for name in temp cpu used process; do
+        printf 'theme[%s_start]="%s"\ntheme[%s_mid]="%s"\ntheme[%s_end]="%s"\n' "$name" "${c[accent]}" "$name" \
+            "${c[warn]}" "$name" "${c[error]}"
+    done
+    printf 'theme[free_start]="%s"\ntheme[free_mid]="%s"\ntheme[free_end]="%s"\n' "$(mix "${c[accent]}" "${c[bg]}" 15)" \
+        "$(mix "${c[accent]}" "${c[bg]}" 55)" "${c[accent]}"
+    printf 'theme[cached_start]="%s"\ntheme[cached_mid]="%s"\ntheme[cached_end]="%s"\n' "$(mix "${c[info]}" "${c[bg]}" 15)" \
+        "$(mix "${c[info]}" "${c[bg]}" 55)" "${c[info]}"
+    printf 'theme[available_start]="%s"\ntheme[available_mid]="%s"\ntheme[available_end]="%s"\n' \
+        "$(mix "${c[accent]}" "${c[bg]}" 15)" "$(mix "${c[accent]}" "${c[bg]}" 55)" "${c[accent2]}"
+    printf 'theme[download_start]="%s"\ntheme[download_mid]="%s"\ntheme[download_end]="%s"\n' \
+        "$(mix "${c[accent]}" "${c[bg]}" 15)" "$(mix "${c[accent]}" "${c[bg]}" 55)" "${c[accent]}"
+    printf 'theme[upload_start]="%s"\ntheme[upload_mid]="%s"\ntheme[upload_end]="%s"\n' \
+        "$(mix "${c[warn]}" "${c[bg]}" 15)" "$(mix "${c[warn]}" "${c[bg]}" 55)" "${c[warn]}"
+    unset -f mix
+}
+
+# colors of the tilix profile of the dashboard (dconf)
+tilix_colors() {
+    local uuid="" path palette
+    devdash_conf_on theme.terminal || return 0
+    command -v dconf >/dev/null || return 0
+    devdash_read uuid "$DEVDASH_CONFIG/tilix-profile-uuid"
+    [[ -n $uuid ]] || return 0
+    path="/com/gexperts/Tilix/profiles/$uuid"
+    local -n c=DEVDASH_COLOR
+    palette=$(printf "'%s', " "${c[bg]}" "${c[error]}" "${c[accent]}" "${c[warn]}" "${c[blue]}" "${c[magenta]}" \
+        "${c[info]}" "${c[fg]}" "${c[dim]}" "${c[error2]}" "${c[accent2]}" "${c[warn2]}" "${c[blue2]}" "${c[magenta2]}" \
+        "${c[info2]}" "${c[bright]}")
+    dconf write "$path/background-color" "'${c[bg]}'"
+    dconf write "$path/foreground-color" "'${c[fg]}'"
+    dconf write "$path/bold-color" "'${c[bright]}'"
+    dconf write "$path/cursor-background-color" "'${c[accent]}'"
+    dconf write "$path/cursor-foreground-color" "'${c[bg]}'"
+    dconf write "$path/highlight-background-color" "'${c[selection]}'"
+    dconf write "$path/highlight-foreground-color" "'${c[bright]}'"
+    dconf write "$path/palette" "[${palette%, }]"
+}
+
+# tmux destroy-unattached for [session] on_close: end (closing the window ends the dashboard) or keep
+on_close_option() {
+    [[ ${DEVDASH_CONF[session.on_close]-keep} == end ]] && echo on || echo off
+}
+
+# the tmux keys bound by a configuration file, to unbind them before another one is loaded
+bound_keys() {
+    [[ -r $1 ]] || return 0
+    awk '$1 == "bind" && $2 == "-n" { gsub(/\047/, "", $3); print "-n\t" $3; next }
+         $1 == "bind" && $2 != "-n" { gsub(/\047/, "", $2); print "\t" $2 }' "$1"
+}
+
+apply() {
+    local old="$TMUX_CONF.old" flag key name pane panes
+    devdash_conf_compile "$DEVDASH_COMPILED"
+    # shellcheck source=/dev/null
+    source "$DEVDASH_COMPILED"
+    check >&2 || printf 'devdash-config: the configuration has problems (above): what they affect is left out\n' >&2
+
+    mkdir -p "${BTOP_THEME%/*}"
+    btop_theme | devdash_write "$BTOP_THEME"
+    tilix_colors
+
+    [[ -f $TMUX_CONF ]] && cp -f "$TMUX_CONF" "$old"
+    tmux_conf | devdash_write "$TMUX_CONF"
+    devdash_tmux has-session -t devdash 2>/dev/null || return 0
+
+    # keys of the previous configuration out, then the new one in
+    while IFS=$'\t' read -r flag key; do
+        if [[ -n $flag ]]; then devdash_tmux unbind -n "$key" 2>/dev/null; else devdash_tmux unbind "$key" 2>/dev/null; fi
+    done < <(bound_keys "$old")
+    devdash_tmux source-file "$TMUX_CONF"
+    devdash_tmux set -g destroy-unattached "$(on_close_option)"
+
+    # panes: the enabled ones that are missing are made, the disabled ones end; the rest start again (their colors,
+    # tabs...), keeping what they show (it's saved)
+    panes=$(devdash_tmux list-panes -s -t devdash -F '#{@name} #{pane_id}')
+    for name in system notifier; do
+        pane=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$panes")
+        if devdash_pane_names | grep -qx "$name"; then
+            [[ -n $pane ]] || devdash_pane_create "$name" "$(devdash_cwd)" >/dev/null
+        elif [[ -n $pane ]]; then
+            [[ $name == system ]] && "$DEVDASH_BIN/devdash-switch" monitor
+            devdash_tmux kill-pane -t "$pane"
+        fi
+    done
+    while read -r name pane; do
+        case $name in
+        tree | viewer | monitor | system) devdash_tmux respawn-pane -k -t "$pane" ;;
+        esac
+        devdash_pane_options "$pane" "$name"
+    done < <(devdash_tmux list-panes -s -t devdash -F '#{@name} #{pane_id}')
+    "$DEVDASH_BIN/devdash-switch" --arrange
+}
+
+case ${1-} in
+--init)
+    [[ -f $USER_CONF ]] || { mkdir -p "$DEVDASH_CONFIG" && cp "$DEVDASH_DEFAULTS" "$USER_CONF"; }
+    ;;
+--get) printf '%s\n' "${DEVDASH_CONF[${2-}]-}" ;;
+--set)
+    [[ ${2-} == *.* ]] || { echo "devdash-config: use --set SECTION.KEY VALUE" >&2; exit 2; }
+    "$0" --init
+    devdash_conf_set "$USER_CONF" "${2%%.*}" "${2#*.}" "${3-}"
+    ;;
+--unset)
+    [[ ${2-} == *.* ]] || { echo "devdash-config: use --unset SECTION.KEY" >&2; exit 2; }
+    devdash_conf_unset "$USER_CONF" "${2%%.*}" "${2#*.}"
+    ;;
+--check) check ;;
+--tmux) tmux_conf ;;
+--btop-theme) btop_theme ;;
+--apply) apply ;;
+--on-close) on_close_option ;;
+*)
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

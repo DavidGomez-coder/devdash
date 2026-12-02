@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# devdash ports: the listening tcp ports, their owner, and actions on them (the ports tab of the monitor)
+#
+#   devdash-ports --list                  print the ports ("<port>\t<kind>\t<pid>\t<container>\t<colored row>")
+#   devdash-ports --preview PORT KIND PID CONTAINER   print the details of the owner of a port
+#   devdash-ports --kill PORT PID         stop the process listening on a port (this user's), after confirming it
+#
+# The owner of a port is one of this user's processes (with its pid), a docker container that publishes it, or the
+# system (its process can't be seen without root)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+DOCKER="$DEVDASH_BIN/devdash-docker"
+
+list_ports() {
+    printf '%s\t%s\t%s\t%s\t  %s%-7s %-34s %-9s %s%s\n' "-" "-" "-" "-" "$c_dim" "PORT" "OWNER" "PID" "URL" "$c_reset"
+    devdash_listening_ports | awk -F '\t' -v green="$c_green" -v dim="$c_dim" -v fg="$c_fg" -v muted="$c_muted" \
+        -v cyan="$c_cyan" -v reset="$c_reset" '{
+        port = $1; kind = $2; label = $3; pid = $4; container = $5
+        if (kind == "docker") { icon = green "◆"; color = green }
+        else if (kind == "process") { icon = fg "●"; color = fg }
+        else { icon = dim "·"; color = dim }
+        if (length(label) > 34) label = substr(label, 1, 32) ".."
+        printf "%s\t%s\t%s\t%s\t%s %s%-7s %s%-34s %s%-9s %s%s\n", port, kind, (pid == "" ? "-" : pid), \
+            (container == "" ? "-" : container), icon, cyan, port, color, label, muted, (pid == "" ? "-" : pid), \
+            dim "http://localhost:" port, reset
+    }'
+}
+
+preview_port() {
+    local port=$1 kind=$2 pid=$3 container=$4
+    printf '%s%s %s▌%sport %s%s  %shttp://localhost:%s%s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$port" \
+        "$c_reset$c_bar_bg" "$c_muted" "$port" "$c_reset"
+
+    case $kind in
+    process)
+        ps -o user=,pid=,ppid=,etime=,%cpu=,rss=,args= -p "$pid" 2>/dev/null | awk -v dim="$c_dim" -v fg="$c_fg" \
+            -v reset="$c_reset" '{
+            printf " %sowner%s    %s (pid %s, parent %s)\n", dim, reset, $1, $2, $3
+            printf " %suptime%s   %s · cpu %s%% · memory %.0f MB\n", dim, reset, $4, $5, $6 / 1024
+            $1 = $2 = $3 = $4 = $5 = $6 = ""
+            sub(/^ +/, "")
+            printf " %scommand%s  %s%s%s\n", dim, reset, fg, $0, reset
+        }'
+        printf ' %scwd%s      %s\n' "$c_dim" "$c_reset" "$(readlink "/proc/$pid/cwd" 2>/dev/null || echo -)"
+        devdash_rule
+        printf ' %sall the ports of this process%s\n' "$c_dim" "$c_reset"
+        ss -ltnpH 2>/dev/null | grep "pid=$pid," | awk '{ print "  " $4 }'
+        ;;
+    docker)
+        "$DOCKER" --preview "$container"
+        ;;
+    *)
+        printf '\n %sthe process of this port belongs to another user (root): it can be seen with%s\n' "$c_muted" \
+            "$c_reset"
+        printf '   %ssudo ss -ltnp "sport = :%s"%s\n' "$c_fg" "$port" "$c_reset"
+        ;;
+    esac
+}
+
+kill_port() {
+    local port=$1 pid=$2 name answer
+    name=$(ps -o comm= -p "$pid" 2>/dev/null) || {
+        printf ' %sthe process %s no longer exists%s\n' "$c_dim" "$pid" "$c_reset"
+        return 0
+    }
+    printf '\n %sstop %s (pid %s), listening on port %s?%s [y/N] ' "$c_amber" "$name" "$pid" "$port" "$c_reset"
+    read -r -n 1 answer
+    printf '\n'
+    [[ $answer == [yY] ]] && kill "$pid"
+    return 0
+}
+
+case ${1-} in
+--list) list_ports ;;
+--preview) preview_port "${2-}" "${3-}" "${4-}" "${5-}" ;;
+--kill) kill_port "${2-}" "${3-}" ;;
+*)
+    echo "devdash-ports: unknown option ${1}" >&2
+    exit 2
+    ;;
+esac

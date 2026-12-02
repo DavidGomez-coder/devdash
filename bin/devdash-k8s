@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# devdash k8s: kubernetes objects (pods, deployments, services) of a kubeconfig, context and namespace
+#
+#   devdash-k8s --list                 print the objects of the current kind ("<name>\t<kind>\t<colored row>", after
+#                                      a header line); a message instead if kubectl or a kubeconfig is missing
+#   devdash-k8s --summary              print the current context / namespace
+#   devdash-k8s --preview KIND NAME    print an object: its description, and its last logs for a pod
+#   devdash-k8s --pick-config          choose the kubeconfig and its context (fzf)
+#   devdash-k8s --pick-namespace       choose the namespace (fzf)
+#   devdash-k8s --kind [KIND]          print the kind shown (pods, deployments or services), or set it
+#   devdash-k8s --shell-logs POD       a shell in a pod, below its live logs, in a new dashboard window
+#   devdash-k8s --logs KIND NAME       follow the logs of a pod or a deployment, in less
+#   devdash-k8s --describe KIND NAME   describe an object, in less
+#   devdash-k8s --restart KIND NAME    restart a pod (delete it) or a deployment (rollout restart), after confirming it
+#
+# The kubeconfigs are the files of $KUBECONFIG and the ones in ~/.kube (config, *.yaml, *.yml, *.conf, configs/*)
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+CONFIG_FILE="$DEVDASH_SAVED/k8s-config"
+CONTEXT_FILE="$DEVDASH_SAVED/k8s-context"
+NAMESPACE_FILE="$DEVDASH_SAVED/k8s-namespace"
+KIND_FILE="$DEVDASH_SAVED/k8s-kind"
+KINDS=(pods deployments services)
+LOG_LINES=30
+
+# first line of a state file (empty if missing)
+read_state() {
+    local value
+    devdash_read value "$1"
+    printf '%s\n' "$value"
+}
+
+kind() {
+    local kind
+    devdash_read kind "$KIND_FILE"
+    [[ " ${KINDS[*]} " == *" $kind "* ]] || kind=pods
+    printf '%s\n' "$kind"
+}
+
+# kubeconfig files found (one per line)
+configs() {
+    {
+        tr ':' '\n' <<<"${KUBECONFIG-}"
+        find "$HOME/.kube" -maxdepth 2 -type f \( -name config -o -name '*.yaml' -o -name '*.yml' -o -name '*.conf' \
+            -o -path "$HOME/.kube/configs/*" \) -not -path '*/cache/*' -not -path '*/http-cache/*' 2>/dev/null
+    } | grep -v '^$' | awk '!seen[$0]++' | while read -r file; do [[ -f $file ]] && printf '%s\n' "$file"; done
+}
+
+# kubeconfig in use: the chosen one, or the first found
+config() {
+    local config
+    config=$(read_state "$CONFIG_FILE")
+    [[ -f $config ]] || config=$(configs | head -n 1)
+    printf '%s\n' "$config"
+}
+
+namespace() {
+    local namespace
+    namespace=$(read_state "$NAMESPACE_FILE")
+    printf '%s\n' "${namespace:-default}"
+}
+
+# kubectl on the chosen kubeconfig, context and namespace
+kube() {
+    local context
+    context=$(read_state "$CONTEXT_FILE")
+    kubectl --kubeconfig "$(config)" ${context:+--context "$context"} --namespace "$(namespace)" \
+        --request-timeout=5s "$@"
+}
+
+# the same command line, as text (for the shell window)
+kube_command() {
+    local context
+    context=$(read_state "$CONTEXT_FILE")
+    printf 'kubectl --kubeconfig %q %s--namespace %q' "$(config)" "${context:+--context $(printf %q "$context") }" \
+        "$(namespace)"
+}
+
+# a message instead of the objects (kind "message": no actions)
+message() {
+    printf '%s\t%s\t  %s%s%s\n' "-" "-" "$c_dim" "KUBERNETES" "$c_reset"
+    printf '%s\tmessage\t%s%s%s\n' "-" "$c_amber" "$1" "$c_reset"
+}
+
+list_objects() {
+    command -v kubectl >/dev/null || {
+        message "kubectl isn't installed: see the details below"
+        return
+    }
+    [[ -n $(config) ]] || {
+        message "no kubeconfig found (\$KUBECONFIG or ~/.kube): see the details below"
+        return
+    }
+
+    local kind objects
+    kind=$(kind)
+    if ! objects=$(kube get "$kind" --no-headers 2>&1); then
+        message "$(head -n 1 <<<"$objects")"
+        return
+    fi
+
+    case $kind in
+    pods)
+        printf '%s\t%s\t  %s%-44s %-7s %-20s %-9s %s%s\n' "-" "-" "$c_dim" "POD" "READY" "STATUS" "RESTARTS" "AGE" "$c_reset"
+        awk -v green="$c_green" -v amber="$c_amber" -v red="$c_red" -v dim="$c_dim" -v fg="$c_fg" -v muted="$c_muted" \
+            -v reset="$c_reset" 'NF >= 5 {
+            name = $1; ready = $2; status = $3; restarts = $4; age = $NF
+            split(ready, r, "/")
+            if (status ~ /Error|CrashLoop|BackOff|Failed|Evicted|OOM/) color = red
+            else if (status != "Running" && status != "Completed" || r[1] != r[2] && status != "Completed") color = amber
+            else if (status == "Completed") color = dim
+            else color = green
+            printf "%s\tpod\t%s● %s%-44s %s%-7s %s%-20s %s%-9s %s%s\n", name, color, fg, substr(name, 1, 44), muted, \
+                ready, color, status, (restarts + 0 > 0 ? amber : muted), restarts, muted, age reset
+        }' <<<"$objects"
+        ;;
+    deployments)
+        printf '%s\t%s\t  %s%-44s %-9s %-11s %s%s\n' "-" "-" "$c_dim" "DEPLOYMENT" "READY" "AVAILABLE" "AGE" "$c_reset"
+        awk -v green="$c_green" -v amber="$c_amber" -v fg="$c_fg" -v muted="$c_muted" -v reset="$c_reset" 'NF >= 5 {
+            split($2, r, "/")
+            color = (r[1] == r[2]) ? green : amber
+            printf "%s\tdeployment\t%s● %s%-44s %s%-9s %s%-11s %s%s\n", $1, color, fg, substr($1, 1, 44), color, $2, \
+                muted, $4, $NF, reset
+        }' <<<"$objects"
+        ;;
+    services)
+        printf '%s\t%s\t  %s%-36s %-12s %-16s %s%s\n' "-" "-" "$c_dim" "SERVICE" "TYPE" "CLUSTER-IP" "PORTS" "$c_reset"
+        awk -v green="$c_green" -v cyan="$c_cyan" -v fg="$c_fg" -v muted="$c_muted" -v reset="$c_reset" 'NF >= 6 {
+            printf "%s\tservice\t%s● %s%-36s %s%-12s %-16s %s%s%s\n", $1, green, fg, substr($1, 1, 36), muted, $2, $3, \
+                cyan, $5, reset
+        }' <<<"$objects"
+        ;;
+    esac
+}
+
+summary() {
+    command -v kubectl >/dev/null || {
+        printf 'no kubectl'
+        return
+    }
+    [[ -n $(config) ]] || {
+        printf 'no kubeconfig'
+        return
+    }
+    local context
+    context=$(read_state "$CONTEXT_FILE")
+    [[ -n $context ]] || context=$(kubectl --kubeconfig "$(config)" config current-context 2>/dev/null)
+    printf '%s/%s' "${context:-none}" "$(namespace)"
+}
+
+# how to get kubectl and a local cluster, when they're missing
+help_missing() {
+    printf '%s%s %s▌%skubernetes%s\n\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$c_reset"
+    if ! command -v kubectl >/dev/null; then
+        printf ' %skubectl is needed:%s\n' "$c_fg" "$c_reset"
+        printf '   %ssudo snap install kubectl --classic%s   %s(or the apt repository of kubernetes)%s\n\n' "$c_lime" \
+            "$c_reset" "$c_dim" "$c_reset"
+    fi
+    printf ' %sa local cluster, if there is none:%s\n' "$c_fg" "$c_reset"
+    printf '   %skind create cluster%s       %shttps://kind.sigs.k8s.io%s\n' "$c_lime" "$c_reset" "$c_dim" "$c_reset"
+    printf '   %sminikube start%s            %shttps://minikube.sigs.k8s.io%s\n' "$c_lime" "$c_reset" "$c_dim" "$c_reset"
+    printf '   %sk3d cluster create%s        %shttps://k3d.io%s\n\n' "$c_lime" "$c_reset" "$c_dim" "$c_reset"
+    printf ' %sthe kubeconfigs are read from $KUBECONFIG and ~/.kube (c chooses one and its context)%s\n' "$c_muted" \
+        "$c_reset"
+}
+
+preview_object() {
+    local kind=$1 name=$2
+    if [[ $kind == message || $name == - ]]; then
+        help_missing
+        return
+    fi
+    printf '%s%s %s▌%s%s %s%s  %s%s%s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$kind" "$name" \
+        "$c_reset$c_bar_bg" "$c_muted" "$(summary)" "$c_reset"
+    kube describe "$kind" "$name" 2>&1 | head -n 60 |
+        sed -E "s/^([A-Z][A-Za-z ]+:)/${c_green}\1${c_reset}/; s/(Warning|Failed|Error|BackOff)/${c_red}\1${c_reset}/g"
+    if [[ $kind == pod ]]; then
+        printf '\n%s── last logs ──%s\n' "$c_dim" "$c_reset"
+        kube logs --all-containers --tail "$LOG_LINES" "$name" 2>&1 |
+            sed -E "s/^(.*(ERROR|Error|error|FATAL|Traceback|Exception).*)$/${c_red}\1${c_reset}/"
+    fi
+}
+
+pick_config() {
+    command -v kubectl >/dev/null || return 0
+    local choice file context namespace
+    choice=$(configs | while read -r file; do
+        kubectl --kubeconfig "$file" config get-contexts -o name 2>/dev/null | while read -r context; do
+            printf '%s\t%s\t%s%-30s %s%s%s\n' "$file" "$context" "$c_fg" "$context" "$c_dim" \
+                "$(devdash_pretty_path "$file")" "$c_reset"
+        done
+    done | fzf "${DEVDASH_FZF_STYLE[@]}" --delimiter $'\t' --with-nth 3 --list-label ' kubeconfig · context ' \
+        --header ' ⏎ use  esc cancel')
+    [[ -n $choice ]] || return 0
+    IFS=$'\t' read -r file context _ <<<"$choice"
+    printf '%s\n' "$file" | devdash_write "$CONFIG_FILE"
+    printf '%s\n' "$context" | devdash_write "$CONTEXT_FILE"
+    # the namespace of the context, or default
+    namespace=$(kubectl --kubeconfig "$file" config view -o "jsonpath={.contexts[?(@.name==\"$context\")].context.namespace}" 2>/dev/null)
+    printf '%s\n' "${namespace:-default}" | devdash_write "$NAMESPACE_FILE"
+    devdash_cache_clear k8s-summary
+}
+
+pick_namespace() {
+    command -v kubectl >/dev/null || return 0
+    local namespace
+    namespace=$(kube get namespaces --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null |
+        fzf "${DEVDASH_FZF_STYLE[@]}" --list-label ' namespace ' --header ' ⏎ use  esc cancel')
+    [[ -n $namespace ]] && printf '%s\n' "$namespace" | devdash_write "$NAMESPACE_FILE"
+    devdash_cache_clear k8s-summary
+    return 0
+}
+
+confirm() {
+    local answer
+    printf '\n %s%s%s [y/N] ' "$c_amber" "$1" "$c_reset"
+    read -r -n 1 answer
+    printf '\n'
+    [[ $answer == [yY] ]]
+}
+
+case ${1-} in
+--list) list_objects ;;
+--summary) summary ;;
+--preview) preview_object "${2-}" "${3-}" ;;
+--pick-config) pick_config ;;
+--pick-namespace) pick_namespace ;;
+--kind)
+    if [[ -n ${2-} ]]; then printf '%s\n' "$2" | devdash_write "$KIND_FILE"; else kind; fi
+    ;;
+--shell-logs)
+    command=$(kube_command)
+    "$DEVDASH_BIN/devdash-shellwin" "${2-}" "$command logs --follow --all-containers --tail 50 $(printf %q "${2-}")" \
+        "$command exec -it $(printf %q "${2-}") -- sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'"
+    ;;
+--logs)
+    target=${3-}
+    [[ ${2-} == deployment ]] && target="deployment/$target"
+    kube logs --follow --all-containers --tail 1000 "$target" 2>&1 | less --RAW-CONTROL-CHARS --chop-long-lines +F \
+        --prompt=" ${3-} logs · ctrl-c stop following · F follow · / search · q back"
+    ;;
+--describe) kube describe "${2-}" "${3-}" 2>&1 | less --RAW-CONTROL-CHARS --chop-long-lines ;;
+--restart)
+    case ${2-} in
+    pod) confirm "delete the pod ${3-} (its controller creates it again)?" && kube delete pod "${3-}" ;;
+    deployment) confirm "rollout restart the deployment ${3-}?" && kube rollout restart "deployment/${3-}" ;;
+    esac
+    ;;
+*)
+    echo "devdash-k8s: see the options at the top of $0" >&2
+    exit 2
+    ;;
+esac

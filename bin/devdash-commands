@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# devdash commands: your commands ([commands] of devdash.conf), run in a window of their own (the commands tab of the
+# monitor, or their key: [command-keys])
+#
+#   devdash-commands --list           print the commands ("<name>\tcommand\t<colored row>", after a header line)
+#   devdash-commands --preview NAME   print a command: what it runs, its key, and its last run (status and output)
+#   devdash-commands --run NAME       run it in a new dashboard window, with its live output
+#   devdash-commands --exec NAME      run it here (what that window does): in the directory of the shell pane, then
+#                                     its status; r runs it again, any other key closes the window
+#
+# The last run of each command (status, time, last lines of output) is kept, and shown in the list and the preview
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+
+RUNS="$DEVDASH_SAVED/commands"
+OUTPUT_LINES=200
+
+# names of the commands, in the order of the file
+names() {
+    local entry
+    for entry in "${!DEVDASH_CONF[@]}"; do
+        [[ $entry == commands.* && -n ${DEVDASH_CONF[$entry]} ]] && printf '%s\n' "${entry#commands.}"
+    done | sort
+}
+
+# the key of a command, as it's typed (prefix, then the key)
+key_of() {
+    local key=${DEVDASH_CONF[command-keys.$1]-} prefix
+    [[ -n $key ]] || return 0
+    # shellcheck source=/dev/null
+    source "$DEVDASH_LIB/panes.sh"
+    prefix=$(devdash_key_label "${DEVDASH_CONF[prefix-keys.prefix]:-C-Space}")
+    printf '%s %s' "$prefix" "$key"
+}
+
+# last run of a command: "<status> <epoch>" (empty if it never ran)
+last_run() {
+    local status="" when=""
+    { read -r status when <"$RUNS/$1.status"; } 2>/dev/null
+    [[ -n $status ]] && printf '%s %s\n' "$status" "$when"
+}
+
+# "3m", "2h", "5d" since an epoch
+age() {
+    local now seconds
+    printf -v now '%(%s)T' -1
+    seconds=$((now - $1))
+    if ((seconds < 60)); then echo "${seconds}s"
+    elif ((seconds < 3600)); then echo "$((seconds / 60))m"
+    elif ((seconds < 86400)); then echo "$((seconds / 3600))h"
+    else echo "$((seconds / 86400))d"; fi
+}
+
+list() {
+    local name status when state color run key
+    printf '%s\t%s\t  %s%-18s %-12s %-14s %s%s\n' "-" "-" "$c_dim" "COMMAND" "KEY" "LAST RUN" "RUNS" "$c_reset"
+    if [[ -z $(names) ]]; then
+        printf '%s\tmessage\t%s%s%s\n' "-" "$c_amber" "no commands yet: add them with the customizer (alt-,) or in [commands]" "$c_reset"
+        return
+    fi
+    while read -r name; do
+        read -r status when < <(last_run "$name")
+        if [[ -z $status ]]; then state="never" color=$c_dim
+        elif [[ $status == running ]]; then state="running" color=$c_cyan
+        elif [[ $status == 0 ]]; then state="ok · $(age "$when")" color=$c_green
+        else state="exit $status · $(age "$when")" color=$c_red; fi
+        run=${DEVDASH_CONF[commands.$name]}
+        ((${#run} > 60)) && run="${run:0:58}.."
+        key=$(key_of "$name")
+        printf '%s\tcommand\t%s● %s%-18s %s%-12s %s%-14s %s%s%s\n' "$name" "$color" "$c_fg" "$name" "$c_lime" \
+            "${key:--}" "$color" "$state" "$c_muted" "$run" "$c_reset"
+    done < <(names)
+}
+
+preview() {
+    local name=$1 status when
+    [[ -n ${DEVDASH_CONF[commands.$name]-} ]] || {
+        printf '\n %scommands are lines of the shell, with a name:%s\n\n' "$c_fg" "$c_reset"
+        printf '   %s[commands]%s\n   %stests = make test%s\n   %sup = docker compose up -d%s\n\n' "$c_muted" "$c_reset" \
+            "$c_lime" "$c_reset" "$c_lime" "$c_reset"
+        printf ' %sa key for one (after the prefix):%s\n\n   %s[command-keys]%s\n   %stests = T%s\n\n' "$c_fg" "$c_reset" \
+            "$c_muted" "$c_reset" "$c_lime" "$c_reset"
+        printf ' %sthe customizer (alt-,) adds them too%s\n' "$c_dim" "$c_reset"
+        return
+    }
+    printf '%s%s %s▌%s%s%s  %s%s%s\n' "$c_bar_bg" "$c_bold" "$c_green" "$c_bright" "$name" "$c_reset$c_bar_bg" "$c_muted" \
+        "$(key_of "$name")" "$c_reset"
+    printf ' %srun%s      %s%s%s\n' "$c_dim" "$c_reset" "$c_fg" "${DEVDASH_CONF[commands.$name]}" "$c_reset"
+    printf ' %sin%s       %s%s%s\n' "$c_dim" "$c_reset" "$c_fg" "$(devdash_pretty_path "$(devdash_cwd)")" "$c_reset"
+    read -r status when < <(last_run "$name")
+    if [[ -z $status ]]; then
+        printf ' %slast%s     %snever run%s\n' "$c_dim" "$c_reset" "$c_muted" "$c_reset"
+    else
+        printf ' %slast%s     %s%s%s · %s ago\n' "$c_dim" "$c_reset" "$([[ $status == 0 ]] && echo "$c_green" || echo "$c_red")" \
+            "$([[ $status == 0 ]] && echo ok || echo "exit $status")" "$c_reset" "$(age "$when")"
+    fi
+    devdash_rule
+    [[ -r $RUNS/$name.log ]] && tail -n 60 "$RUNS/$name.log"
+}
+
+# a new window with the command running (outside of the dashboard, here)
+run() {
+    local name=$1
+    [[ -n ${DEVDASH_CONF[commands.$name]-} ]] || return 0
+    if [[ -z ${TMUX-} ]]; then
+        exec "$0" --exec "$name"
+    fi
+    local pane
+    pane=$(tmux new-window -P -F '#{pane_id}' -n "▸ $name" -c "$(devdash_cwd)" "$(printf '%q --exec %q' "$0" "$name")")
+    tmux set -p -t "$pane" @name command \; set -p -t "$pane" @slot none \; set -p -t "$pane" @label "▸ $name" \; \
+        set -p -t "$pane" @before "" \; set -p -t "$pane" @after "" \; \
+        set -p -t "$pane" @hint "#[fg=${DEVDASH_COLOR[muted]}]$name: ${DEVDASH_CONF[commands.$name]//#/##}#[fg=${DEVDASH_COLOR[faint]}]  ·  #[fg=${DEVDASH_COLOR[accent2]}]r#[fg=${DEVDASH_COLOR[muted]}] again (when it ends)#[fg=${DEVDASH_COLOR[faint]}]  ·  #[fg=${DEVDASH_COLOR[accent2]}]alt-w#[fg=${DEVDASH_COLOR[muted]}] dashboard"
+}
+
+# run the command in this terminal, keep its status and output, then wait for a key
+execute() {
+    local name=$1 command status now answer
+    command=${DEVDASH_CONF[commands.$name]-}
+    [[ -n $command ]] || exit 0
+    mkdir -p "$RUNS"
+    cd "$(devdash_cwd)" || exit 1
+    while :; do
+        clear
+        printf -v now '%(%s)T' -1
+        printf 'running %s\n' "$now" | devdash_write "$RUNS/$name.status"
+        printf '%s%s▸ %s%s  %s%s%s  %s%s%s\n\n' "$c_bold" "$c_green" "$name" "$c_reset" "$c_fg" "$command" "$c_reset" \
+            "$c_dim" "$(devdash_pretty_path "$PWD")" "$c_reset"
+        bash -c "$command"
+        status=$?
+        printf -v now '%(%s)T' -1
+        printf '%s %s\n' "$status" "$now" | devdash_write "$RUNS/$name.status"
+        # its output, as the terminal shows it (colors included), for the preview
+        # (without the empty lines below it: the preview follows the end of the output)
+        [[ -n ${TMUX_PANE-} ]] && tmux capture-pane -p -e -J -S "-$OUTPUT_LINES" -t "$TMUX_PANE" |
+            awk '{ line[NR] = $0; text = $0; gsub(/\033\[[0-9;]*m/, "", text) } text ~ /[^[:space:]]/ { last = NR }
+                END { for (i = 1; i <= last; i++) print line[i] }' | devdash_write "$RUNS/$name.log"
+        if ((status == 0)); then
+            printf '\n%s✓ %s ended%s' "$c_green" "$name" "$c_reset"
+        else
+            printf '\n%s✗ %s ended with status %s%s' "$c_red" "$name" "$status" "$c_reset"
+        fi
+        printf '   %sr run again · any other key closes%s ' "$c_dim" "$c_reset"
+        read -r -s -n 1 answer
+        [[ $answer == r ]] || break
+    done
+}
+
+case ${1-} in
+--list) list ;;
+--preview) preview "${2-}" ;;
+--run) run "${2-}" ;;
+--exec) execute "${2-}" ;;
+*)
+    echo "devdash-commands: use --list, --preview NAME, --run NAME or --exec NAME" >&2
+    exit 2
+    ;;
+esac

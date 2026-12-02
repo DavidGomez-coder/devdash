@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# devdash-switch: changes what the dashboard shows (run by the tmux keys, see devdash-config --tmux)
+#
+#   devdash-switch NAME        show a pane and focus it: files (the tree), viewer, shell, monitor or system
+#   devdash-switch --toggle    show the other view of the active side (files <-> shell, monitor <-> system)
+#   devdash-switch --layout    size the panes ([layout] *_width: a share of the window between a minimum and a maximum)
+#   devdash-switch --arrange   place the panes again as the configuration says (sides, order, which ones)
+#   devdash-switch --restore   show what was shown when it was left (or the configured start), and focus it
+#   devdash-switch --save      save what's shown and the focused pane (to open it again as it was)
+#   devdash-switch --tab TAB   show the monitor with a tab (docker, git, ports, k8s or commands)
+#   devdash-switch --next-window   go to the next window: the dashboard or a container shell (not the stash)
+#   devdash-switch --help      show the keys in a popup
+#   devdash-switch --customize open the customizer in a popup
+#
+# The window "main" shows two sides, in the order of [layout] sides: the files side (the tree and the viewer, or the
+# shell) and the monitor side (the monitor, or btop). The panes not shown wait, still running, in the window "stash"
+
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/../lib/devdash/common.sh"
+# shellcheck source=/dev/null
+source "$DEVDASH_LIB/panes.sh"
+
+declare -A ID WINDOW
+
+# where each pane is: ID[name], WINDOW[name]
+load_panes() {
+    local name id window
+    ID=() WINDOW=()
+    while read -r name id window; do
+        [[ -n $name ]] && ID[$name]=$id WINDOW[$name]=$window
+    done < <(devdash_tmux list-panes -s -t devdash -F '#{@name} #{pane_id} #{window_name}' 2>/dev/null)
+}
+
+# names of the panes of main, from left to right
+main_order() {
+    devdash_tmux list-panes -t devdash:main -F '#{pane_left} #{@name}' 2>/dev/null | sort -n | awk '{ printf "%s ", $2 }'
+}
+
+# what's shown: LEFT (files | shell), RIGHT (monitor | system) and FOCUS, as saved (or the configured start)
+read_state() {
+    local item
+    LEFT=${DEVDASH_CONF[layout.left]-files} RIGHT=${DEVDASH_CONF[layout.right]-monitor} FOCUS=""
+    if [[ -r $DEVDASH_LAYOUT ]]; then
+        read -r -a items <"$DEVDASH_LAYOUT"
+        for item in "${items[@]}"; do
+            case $item in left=*) LEFT=${item#*=} ;; right=*) RIGHT=${item#*=} ;; focus=*) FOCUS=${item#*=} ;; esac
+        done
+    fi
+    [[ $LEFT == @(files|shell) ]] || LEFT=files
+    [[ $RIGHT == @(monitor|system) ]] || RIGHT=monitor
+}
+
+save_state() {
+    printf 'left=%s right=%s focus=%s\n' "$LEFT" "$RIGHT" "$FOCUS" | devdash_write "$DEVDASH_LAYOUT"
+}
+
+# the panes main has to show, from left to right
+wanted() {
+    local side name group=() order
+    devdash_conf_words order layout.sides
+    [[ ${#order[@]} -eq 2 ]] || order=(files monitor)
+    for side in "${order[@]}"; do
+        if [[ $side == files ]]; then
+            if [[ $LEFT == shell ]]; then
+                group+=(shell)
+            else
+                devdash_conf_words files layout.files
+                for name in "${files[@]}"; do
+                    [[ $name == viewer ]] && ! devdash_conf_on layout.viewer && continue
+                    [[ $name == @(tree|viewer) && -n ${ID[$name]-} ]] && group+=("$name")
+                done
+                [[ " ${group[*]} " == *" tree "* ]] || group+=(tree)
+            fi
+        else
+            if [[ $RIGHT == system && -n ${ID[system]-} ]]; then group+=(system); else group+=(monitor); fi
+        fi
+    done
+    printf '%s ' "${group[@]}"
+}
+
+# a pane into the stash (the window is made again if it was emptied)
+to_stash() {
+    if devdash_tmux list-panes -t devdash:stash &>/dev/null; then
+        devdash_tmux join-pane -d -v -s "$1" -t devdash:stash \; select-layout -t devdash:stash tiled
+    else
+        devdash_tmux break-pane -d -n stash -s "$1"
+    fi
+}
+
+# place the panes of main as wanted: the first one in, the rest out to the stash, then the others after it
+arrange() {
+    local want current name previous
+    load_panes
+    read -r -a want <<<"$(wanted)"
+    current=$(main_order)
+    if [[ $current != "${want[*]} " ]]; then
+        read -r -a current <<<"$current"
+        [[ ${WINDOW[${want[0]}]} == main ]] || devdash_tmux join-pane -d -h -s "${ID[${want[0]}]}" -t "${ID[${current[0]}]}"
+        for name in "${current[@]}"; do
+            [[ $name != "${want[0]}" ]] && to_stash "${ID[$name]}"
+        done
+        previous=${want[0]}
+        for name in "${want[@]:1}"; do
+            devdash_tmux join-pane -d -h -s "${ID[$name]}" -t "${ID[$previous]}"
+            previous=$name
+        done
+    fi
+    layout
+}
+
+# a share of the width ("36% 72 100": percent, minimum, maximum of columns)
+width_of() {
+    local total=$1 percent min max columns
+    read -r percent min max <<<"${DEVDASH_CONF[layout.$2]-}"
+    percent=${percent%\%}
+    [[ $percent =~ ^[0-9]+$ ]] || percent=30
+    columns=$((total * percent / 100))
+    [[ $min =~ ^[0-9]+$ ]] && ((columns < min)) && columns=$min
+    [[ $max =~ ^[0-9]+$ ]] && ((columns > max)) && columns=$max
+    echo "$columns"
+}
+
+layout() {
+    local total name pane panes
+    total=$(devdash_tmux display-message -p -t devdash:main '#{window_width}')
+    [[ -n $total ]] || return 0
+    panes=$(devdash_tmux list-panes -t devdash:main -F '#{pane_id} #{@name}')
+    while read -r pane name; do
+        case $name in
+        # the viewer takes the rest of the window; without it, the tree does
+        tree) [[ $panes == *" viewer"* ]] && devdash_tmux resize-pane -t "$pane" -x "$(width_of "$total" tree_width)" ;;
+        monitor) devdash_tmux resize-pane -t "$pane" -x "$(width_of "$total" monitor_width)" ;;
+        system) devdash_tmux resize-pane -t "$pane" -x "$(width_of "$total" system_width)" ;;
+        esac
+    done <<<"$panes"
+    return 0
+}
+
+# show a pane (and its side) and focus it
+show() {
+    local name=$1
+    read_state
+    case $name in
+    files | tree) LEFT=files name=tree ;;
+    viewer)
+        LEFT=files
+        devdash_conf_on layout.viewer || name=tree
+        ;;
+    shell) LEFT=shell ;;
+    monitor | system) RIGHT=$name ;;
+    *) return 0 ;;
+    esac
+    arrange
+    load_panes
+    [[ -n ${ID[$name]-} ]] && devdash_tmux select-window -t devdash:main \; select-pane -t "${ID[$name]}"
+    FOCUS=$name
+    save_state
+}
+
+# save what's shown and the pane focused in main
+save() {
+    local active
+    read_state
+    active=$(devdash_tmux display-message -p -t devdash:main '#{@name}' 2>/dev/null)
+    [[ -n $active ]] && FOCUS=$active
+    save_state
+}
+
+restore() {
+    local name
+    read_state
+    devdash_conf_on session.restore || FOCUS=""
+    arrange
+    load_panes
+    name=${FOCUS:-tree}
+    [[ ${WINDOW[$name]-} == main ]] || name=$(main_order | awk '{ print $1 }')
+    devdash_tmux select-window -t devdash:main \; select-pane -t "${ID[$name]}"
+}
+
+# show the monitor with a tab: through its fzf http server (see devdash-monitor)
+monitor_tab() {
+    local port="" key=""
+    show monitor
+    { read -r port <"$DEVDASH_STATE/monitor-port" && read -r key <"$DEVDASH_STATE/monitor-key"; } 2>/dev/null || return 0
+    curl --silent --max-time 2 -X POST "http://127.0.0.1:$port" -H "x-api-key: $key" \
+        --data "transform('$DEVDASH_BIN/devdash-monitor' --tab $1)" >/dev/null 2>&1
+}
+
+popup() {
+    devdash_tmux display-popup -E -w "$1" -h "$2" -b rounded -S "fg=${DEVDASH_COLOR[accent]}" \
+        -s "bg=${DEVDASH_COLOR[bg]}" "$3"
+}
+
+case ${1-} in
+--layout) layout ;;
+--arrange) arrange ;;
+--restore) restore ;;
+--save) save ;;
+--tab) monitor_tab "${2-docker}" ;;
+--help) popup 104 44 "$DEVDASH_BIN/devdash-help" ;;
+--customize) popup 90% 90% "$DEVDASH_BIN/devdash-customize" ;;
+--next-window)
+    # the window after the active one (the stash left out), back to the first after the last
+    next=$(devdash_tmux list-windows -t devdash -F '#{window_index} #{window_name} #{window_active}' | awk '
+        $2 == "stash" { next }
+        { index_[++count] = $1; if ($3 == 1) active = count }
+        END { if (count) print index_[active % count + 1] }')
+    [[ -n $next ]] && devdash_tmux select-window -t "devdash:$next"
+    ;;
+--toggle)
+    case $(devdash_tmux display-message -p '#{@name}') in
+    tree | viewer) show shell ;;
+    shell) show files ;;
+    monitor) devdash_conf_on layout.system && show system ;;
+    system) show monitor ;;
+    esac
+    ;;
+*) show "${1-}" ;;
+esac
